@@ -877,7 +877,26 @@ For each case, check that:
      DREAM (reconnecting comes in step 8). Parallel resume comes in step 8.
    * Tests run in a temporary working directory (`conftest.py`), with the
      repository root on `PYTHONPATH` for the Ray workers.
-7. Signal handling (`_GracefulInterrupt`), with tests H.
+7. **Done.** Signal handling (`tinyDA/interrupt.py`), with tests H
+   (`tests/test_interrupt.py`), for sequential sampling. Notes:
+   * `sample()` and `resume()` take `handle_signals=True` and
+     `interrupt_signals` (default `{"SIGINT": "immediate", "SIGTERM":
+     "immediate", "SIGUSR1": "finish_iteration"}`). The handlers are installed
+     by `_SequentialRun.run()` (`GracefulInterrupt`), only in the main thread,
+     and restored afterwards.
+   * "immediate" raises `Interrupted` (a `BaseException`, so it passes model
+     wrappers that catch `Exception`) from the handler; the iteration is rolled
+     back. "finish_iteration" sets a flag, checked by the chains' per-iteration
+     callback and before each chain starts, so chains not started stay pending.
+   * The run saves and returns the samples so far with `"status":
+     "interrupted"` and `"signal"` (the signal that stopped it), with a warning.
+   * A model failure after a signal (also one caught by the wrapper, which
+     returns None) raises `Interrupted` in the failure tracker: rolled back,
+     not rejected or recorded.
+   * A second "immediate" signal restores the previous handlers and raises
+     `KeyboardInterrupt`, also while the checkpoint is written (the temporary
+     file is removed).
+   * Parallel mode keeps its old behaviour until step 8.
 8. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
    `MultipleTry` / `DREAM`, with tests F and test 42.
 9. Docs: an example model wrapper with a timeout, a SLURM job-script example with

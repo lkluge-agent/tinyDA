@@ -19,6 +19,12 @@ from .checkpoint import (
     iterations_completed,
 )
 from .rng import spawn_chain_states
+from .interrupt import (
+    GracefulInterrupt,
+    Interrupted,
+    check_interrupt_signals,
+    raise_if_interrupted,
+)
 
 # what tinyDA.sample() can do when a model evaluation fails.
 ON_MODEL_FAILURE_OPTIONS = ("reject", "checkpoint", "raise")
@@ -54,6 +60,8 @@ def sample(
     seed=None,
     checkpoint_path=DEFAULT_CHECKPOINT_PATH,
     checkpoint_interval=None,
+    handle_signals=True,
+    interrupt_signals=None,
 ):
     """Returns MCMC samples given a tinyDA.Posterior and a tinyDA.Proposal.
     This function takes as input a tinyDA.Posterior instance, or a list of
@@ -182,6 +190,29 @@ def sample(
         Saving takes time, so choose an interval that is long compared to
         an iteration, e.g. 1800 for a model that runs for minutes. Default
         is None (off). Only for sequential sampling for now.
+    handle_signals : bool, optional
+        Whether to catch the signals in interrupt_signals while sampling,
+        to stop gracefully: the state of the sampler is saved to
+        checkpoint_path, and the samples so far are returned with
+        'status': 'interrupted' (and a warning), so that sampling can be
+        continued with tinyDA.resume(). Pressing Ctrl-C (or sending the
+        signal) a second time stops the process at once. The previous
+        handlers are restored afterwards. Signals are only caught in the
+        main thread, and only for sequential sampling for now. Default is
+        True.
+    interrupt_signals : dict or None, optional
+        The signals to catch, by name, and what to do: 'immediate' stops at
+        once, and rolls the iteration in progress back (a model run in
+        progress is lost); 'finish_iteration' finishes the iteration in
+        progress, then stops. Default is None, which means
+        {'SIGINT': 'immediate', 'SIGTERM': 'immediate',
+        'SIGUSR1': 'finish_iteration'}: Ctrl-C and the SIGTERM of a job
+        scheduler at the end of the wall time stop at once, and SIGUSR1
+        can be sent as an early warning, e.g. with SLURM's
+        '#SBATCH --signal=B:USR1@600' (then start Python with 'exec' in
+        the job script, so that it receives the signal). Note that SIGUSR1
+        no longer stops the process while sampling. Signals that the
+        platform does not have are skipped.
 
     Returns
     ----------
@@ -201,7 +232,8 @@ def sample(
         far (see tinyDA.checkpoint_to_result(), each level cut to its
         shortest chain), with the additional keys 'status' ('incomplete'),
         'iterations_completed', 'iterations_target', 'chain_indices',
-        'checkpoint_path' and 'error'.
+        'checkpoint_path' and 'error'. If sampling was interrupted by a
+        signal, 'status' is 'interrupted', and 'signal' holds its name.
     """
 
     if on_model_failure not in ON_MODEL_FAILURE_OPTIONS:
@@ -215,6 +247,7 @@ def sample(
 
     if checkpoint_interval is not None and checkpoint_interval < 0:
         raise ValueError("checkpoint_interval must be a number of seconds, or None.")
+    interrupt_signals = check_interrupt_signals(interrupt_signals)
 
     failure_options = _chain_failure_options(
         on_model_failure, max_consecutive_failures, max_initial_draws
@@ -365,6 +398,8 @@ def sample(
             "checkpoint_interval": checkpoint_interval,
             "force_sequential": force_sequential,
             "force_progress_bar": force_progress_bar,
+            "handle_signals": handle_signals,
+            "interrupt_signals": interrupt_signals,
         }
         if sampler == "DA":
             settings["subchain_length"] = subchain_length
@@ -812,18 +847,38 @@ class _SequentialRun:
 
     def run(self):
         """Samples all chains to the target number of iterations, and
-        returns the output of tinyDA.sample()."""
+        returns the output of tinyDA.sample(). Signals are caught while
+        sampling (see tinyDA.interrupt)."""
 
+        with GracefulInterrupt(
+            self.settings.get("interrupt_signals"),
+            self.settings.get("handle_signals", True),
+        ) as interrupt:
+            self.interrupt = interrupt
+            self.current = None
+            try:
+                return self._run()
+            except Interrupted as stop:
+                return self.interrupted(stop)
+
+    def _after_iteration(self, chain):
+        # called by the chains after each complete iteration.
+        self.interrupt.check()
+        if self.checkpoint_interval is not None:
+            self._save_periodically(chain)
+
+    def _run(self):
         iterations = self.settings["iterations"]
         n_chains = len(self.chains)
-        callback = (
-            self._save_periodically if self.checkpoint_interval is not None else None
-        )
 
         for i in range(n_chains):
             chain = self.chains[i]
             if chain is not None and iterations_completed(chain) >= iterations:
                 continue
+
+            # a signal asked to stop: chains that have not started stay pending.
+            self.interrupt.check()
+            self.current = i
 
             print("Sampling chain {}/{}".format(i + 1, n_chains))
 
@@ -832,6 +887,7 @@ class _SequentialRun:
                 try:
                     chain = _build_chain(self.posteriors, self.settings, entry)
                 except ModelEvaluationError as error:
+                    raise_if_interrupted(error)
                     return self.stop(i, error)
                 self.chains[i] = chain
                 self.pending.remove(entry)
@@ -839,9 +895,12 @@ class _SequentialRun:
             remaining = iterations - iterations_completed(chain)
             if remaining > 0:
                 try:
-                    chain.sample(remaining, callback=callback)
+                    chain.sample(remaining, callback=self._after_iteration)
                 except ModelEvaluationError as error:
+                    raise_if_interrupted(error)
                     return self.stop(i, error)
+
+        self.current = None
 
         # a periodic checkpoint is brought up to date, so that it does not
         # look unfinished.
@@ -852,13 +911,30 @@ class _SequentialRun:
         result["seed"] = self.seed
         return result
 
-    def stop(self, failed_chain, error):
-        """Saves the state after chain failed_chain stopped with the given
-        error, and warns and returns the samples so far, or raises
-        tinyDA.SamplingInterrupted (on_model_failure='raise')."""
+    def interrupted(self, stop):
+        """Saves the state after a signal stopped sampling, and warns and
+        returns the samples so far, with 'status': 'interrupted'."""
 
-        path = self.save(failed_chain, error)
+        # the chain that was sampling has been rolled back, or has finished
+        # its iteration. Its failure is not a failure of the model.
+        if self.current is not None and self.chains[self.current] is not None:
+            self.chains[self.current].failure = None
 
+        path = self.save(self.current, stop)
+        result = self._partial_result(path, None)
+        result["status"] = "interrupted"
+        result["signal"] = stop.signal_name
+
+        message = "Sampling was {}.".format(stop)
+        if path is not None:
+            message += (
+                " The state of the sampler was saved to {}; continue with "
+                "tinyDA.resume({!r}).".format(path, os.fspath(path))
+            )
+        warnings.warn(message)
+        return result
+
+    def _partial_result(self, path, error):
         if any(chain is not None for chain in self.chains):
             result = checkpoint_to_result(
                 {
@@ -882,6 +958,16 @@ class _SequentialRun:
             }
         result["checkpoint_path"] = path
         result["error"] = error
+        return result
+
+    def stop(self, failed_chain, error):
+        """Saves the state after chain failed_chain stopped with the given
+        error, and warns and returns the samples so far, or raises
+        tinyDA.SamplingInterrupted (on_model_failure='raise')."""
+
+        path = self.save(failed_chain, error)
+
+        result = self._partial_result(path, error)
 
         message = "Sampling stopped: chain {} failed ({}: {}).".format(
             failed_chain, type(error).__name__, error
@@ -918,6 +1004,8 @@ def resume(
     max_consecutive_failures=_KEEP,
     checkpoint_path=_KEEP,
     checkpoint_interval=_KEEP,
+    handle_signals=_KEEP,
+    interrupt_signals=_KEEP,
 ):
     """Continues sampling from a checkpoint, written by tinyDA.sample() when
     sampling stopped early (or periodically), or by tinyDA.save_checkpoint().
@@ -957,6 +1045,10 @@ def resume(
         file that is resumed, or the setting of the run if a loaded
         checkpoint is given.
     checkpoint_interval : float or None, optional
+        See tinyDA.sample(). Default is the setting of the run.
+    handle_signals : bool, optional
+        See tinyDA.sample(). Default is the setting of the run.
+    interrupt_signals : dict or None, optional
         See tinyDA.sample(). Default is the setting of the run.
 
     Returns
@@ -1019,6 +1111,13 @@ def resume(
         settings["checkpoint_path"] = path
     if checkpoint_interval is not _KEEP:
         settings["checkpoint_interval"] = checkpoint_interval
+    settings.setdefault("handle_signals", True)
+    settings.setdefault("interrupt_signals", None)
+    if handle_signals is not _KEEP:
+        settings["handle_signals"] = handle_signals
+    if interrupt_signals is not _KEEP:
+        settings["interrupt_signals"] = interrupt_signals
+    settings["interrupt_signals"] = check_interrupt_signals(settings["interrupt_signals"])
 
     # the posteriors, coarsest first, for the chains that are not started.
     if posteriors is None:

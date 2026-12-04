@@ -2,6 +2,7 @@ import time
 
 from .exceptions import ModelEvaluationError, ConsecutiveFailuresError
 from .link import FailedLink
+from .interrupt import raise_if_interrupted
 
 # the ways a chain can handle a failed model evaluation.
 ON_MODEL_FAILURE_OPTIONS = ("reject", "raise")
@@ -114,6 +115,11 @@ class FailureTracker:
             If max_consecutive_failures evaluations have failed in a row.
         """
 
+        # a failure after a signal is part of the interruption (the signal
+        # usually reaches the model as well): it is rolled back, not
+        # rejected or recorded.
+        raise_if_interrupted(error)
+
         # in 'raise' mode, and when a coarser level has already given up,
         # the error is passed on.
         if not self.rejects or isinstance(error, ConsecutiveFailuresError):
@@ -207,6 +213,7 @@ def create_initial_links(create, prior, initial_parameters, tracker, max_initial
         try:
             return initial_parameters, create(initial_parameters)
         except ModelEvaluationError as error:
+            raise_if_interrupted(error)
             raise ModelEvaluationError(
                 "The model evaluation failed at the initial parameters {}, so the "
                 "chain cannot start. Choose other initial parameters. "
@@ -221,6 +228,7 @@ def create_initial_links(create, prior, initial_parameters, tracker, max_initial
         try:
             return initial_parameters, create(initial_parameters)
         except ModelEvaluationError as error:
+            raise_if_interrupted(error)
             last_error = error
             runtime = time.perf_counter() - start_time
             tracker.failed_evaluations.append(

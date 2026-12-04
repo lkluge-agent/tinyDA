@@ -146,3 +146,42 @@ class CopyingModel(FailingModel):
             shutil.copy(self.source, self.target)
             self.copied.append(self.calls)
         return self.base(theta)
+
+
+class SignalingModel(FailingModel):
+    """A working model that sends signals to its own process on the given
+    calls ({call: [signal names]}), as a user or a job scheduler would. With
+    then_raise, it raises afterwards, like an external model that was
+    killed by the same signal. It records the handlers it sees."""
+
+    def __init__(self, base, signals, then_raise=False):
+        super().__init__(base, ())
+        self.signals = {call: list(names) for call, names in signals.items()}
+        self.then_raise = then_raise
+        self.handlers = []
+
+    def __call__(self, theta):
+        import os
+        import signal
+
+        self.calls += 1
+        self.handlers.append(signal.getsignal(signal.SIGTERM))
+        names = self.signals.get(self.calls, [])
+        for name in names:
+            os.kill(os.getpid(), getattr(signal, name))
+            # give Python the chance to run the handler.
+            signal.getsignal(getattr(signal, name))
+        if names and self.then_raise:
+            raise RuntimeError("killed by {}".format(names))
+        return self.base(theta)
+
+
+class CatchingModel(SignalingModel):
+    """Like SignalingModel, but it catches everything, also the
+    interruption, and returns None, like a careless model wrapper."""
+
+    def __call__(self, theta):
+        try:
+            return super().__call__(theta)
+        except BaseException:
+            return None
