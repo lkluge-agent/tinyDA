@@ -763,14 +763,17 @@ def test_sample_without_failures_has_empty_records():
 
 
 def test_sample_raise_mode():
+    """sample() saves the state, then raises SamplingInterrupted, with the
+    ModelEvaluationError as its cause (see also tests/test_resume.py)."""
     np.random.seed(19)
-    with pytest.raises(ModelEvaluationError):
+    with pytest.raises(tda.SamplingInterrupted) as excinfo:
         tda.sample(
             make_posterior(FailingModel(fail_on_calls={5})),
             make_proposal(),
             iterations=10,
             on_model_failure="raise",
         )
+    assert isinstance(excinfo.value.__cause__, ModelEvaluationError)
 
 
 def test_sample_rejects_invalid_options():

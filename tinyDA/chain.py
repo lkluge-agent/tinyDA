@@ -9,7 +9,7 @@ from .proposal import *
 from .utils import *
 from .exceptions import ModelEvaluationError
 from .failures import FailureTracker, create_initial_links
-from .rng import init_with_chain_rng, with_chain_rng
+from .rng import init_with_chain_rng, with_chain_rng, sync_chain_rng
 from .snapshot import Snapshot
 
 
@@ -128,7 +128,7 @@ class Chain:
         return getattr(self, "failure", None) is not None
 
     @with_chain_rng
-    def sample(self, iterations, progressbar=True):
+    def sample(self, iterations, progressbar=True, callback=None):
         """
         Parameters
         ----------
@@ -136,6 +136,10 @@ class Chain:
             Number of MCMC samples to generate.
         progressbar : bool, optional
             Whether to draw a progressbar, default is True.
+        callback : callable or None, optional
+            Called with the chain after each complete iteration, e.g. to
+            save a checkpoint. The chain's random number stream
+            (_rng_state) is up to date when it is called. Default is None.
         """
 
         # Set up a progressbar, if required.
@@ -158,6 +162,10 @@ class Chain:
 
                 # run one iteration, which is rolled back if it does not finish.
                 _run_iteration(self)
+
+                if callback is not None:
+                    sync_chain_rng(self)
+                    callback(self)
         finally:
             # close the progressbar if it was initialised.
             if progressbar:
@@ -439,7 +447,7 @@ class DAChain:
             self._get_proposal_index = self._get_fixed_proposal_index
 
     @with_chain_rng
-    def sample(self, iterations, progressbar=True):
+    def sample(self, iterations, progressbar=True, callback=None):
         """
         Parameters
         ----------
@@ -447,6 +455,10 @@ class DAChain:
             Number of MCMC samples to generate.
         progressbar : bool, optional
             Whether to draw a progressbar, default is True.
+        callback : callable or None, optional
+            Called with the chain after each complete iteration, e.g. to
+            save a checkpoint. The chain's random number stream
+            (_rng_state) is up to date when it is called. Default is None.
         """
 
         # Set up a progressbar, if required.
@@ -474,6 +486,10 @@ class DAChain:
 
                 # run one iteration, which is rolled back if it does not finish.
                 _run_iteration(self)
+
+                if callback is not None:
+                    sync_chain_rng(self)
+                    callback(self)
         finally:
             # close the progressbar if it was initialised.
             if progressbar:
@@ -918,7 +934,7 @@ class MLDAChain:
         return getattr(self, "failure", None) is not None
 
     @with_chain_rng
-    def sample(self, iterations, progressbar=True):
+    def sample(self, iterations, progressbar=True, callback=None):
         """
         Parameters
         ----------
@@ -926,6 +942,10 @@ class MLDAChain:
             Number of MCMC samples to generate.
         progressbar : bool, optional
             Whether to draw a progressbar, default is True.
+        callback : callable or None, optional
+            Called with the chain after each complete iteration, e.g. to
+            save a checkpoint. The chain's random number stream
+            (_rng_state) is up to date when it is called. Default is None.
         """
 
         # Set up a progressbar, if required.
@@ -948,6 +968,10 @@ class MLDAChain:
 
                 # run one iteration, which is rolled back if it does not finish.
                 _run_iteration(self)
+
+                if callback is not None:
+                    sync_chain_rng(self)
+                    callback(self)
         finally:
             # close the progressbar if it was initialised.
             if progressbar:

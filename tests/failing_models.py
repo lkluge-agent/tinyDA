@@ -123,3 +123,26 @@ class UnpicklableError(Exception):
         super().__init__("code {}: {}".format(code, detail))
         self.code = code
         self.detail = detail
+
+
+class CopyingModel(FailingModel):
+    """A working model that copies a file on the given calls, e.g. to keep
+    the periodic checkpoint as it was at that time, as if the process had
+    been killed then."""
+
+    def __init__(self, base, copy_on_calls, source, target):
+        super().__init__(base, ())
+        self.copy_on_calls = set(copy_on_calls)
+        self.source = source
+        self.target = target
+        self.copied = []
+
+    def __call__(self, theta):
+        import os
+        import shutil
+
+        self.calls += 1
+        if self.calls in self.copy_on_calls and os.path.exists(self.source):
+            shutil.copy(self.source, self.target)
+            self.copied.append(self.calls)
+        return self.base(theta)

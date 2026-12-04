@@ -281,6 +281,20 @@ def _load_posteriors(blobs, n_posteriors, info):
     return posteriors
 
 
+def _get_likelihood_bias(posterior):
+    """Returns the arguments of the last set_bias() call of the likelihood
+    of a posterior (the state of an adaptive error model), or None."""
+
+    likelihood = getattr(posterior, "likelihood", None)
+    if not callable(getattr(likelihood, "set_bias", None)):
+        return None
+    if hasattr(likelihood, "get_bias"):
+        return tuple(likelihood.get_bias())
+    if hasattr(likelihood, "bias") and hasattr(likelihood, "cov_bias"):
+        return (likelihood.bias, likelihood.cov_bias)
+    return None
+
+
 # --------------------------------------------------------------------------------------------
 # public interface
 
@@ -295,6 +309,7 @@ def save_checkpoint(
     error=None,
     seed=None,
     dream_archive=None,
+    posteriors=None,
 ):
     """Saves the state of a sampler to a file, from which sampling can be
     resumed.
@@ -326,6 +341,10 @@ def save_checkpoint(
         The seed of the run (as returned by tinyDA.sample()).
     dream_archive : optional
         The contents of the shared archive of the DREAM proposal.
+    posteriors : list or None, optional
+        The posteriors of the run, coarsest first, for the chains that have
+        not been started. Default is None, which uses those of the first
+        started chain.
 
     Returns
     ----------
@@ -338,6 +357,10 @@ def save_checkpoint(
     started = [chain for chain in chains if chain is not None]
     if not started and not pending:
         raise ValueError("There is nothing to save: no chain has been started.")
+    if posteriors is None and started:
+        posteriors = get_posteriors(started[0])
+    if posteriors is not None and not isinstance(posteriors, (list, tuple)):
+        posteriors = [posteriors]
 
     all_settings = get_settings(started[0]) if started else {}
     all_settings.update(settings or {})
@@ -358,14 +381,15 @@ def save_checkpoint(
         "traceback": _format_traceback(error),
         "seed": seed,
         "dream_archive": dream_archive,
+        "posteriors": list(posteriors) if posteriors is not None else None,
     }
 
     # register the posteriors of each level first, so that their levels are
     # known.
     posterior_keys = {}
     levels = {}
-    for chain in started:
-        for level, posterior in enumerate(get_posteriors(chain)):
+    for level_posteriors in [posteriors or []] + [get_posteriors(chain) for chain in started]:
+        for level, posterior in enumerate(level_posteriors):
             if isinstance(posterior, Posterior):
                 key = posterior_keys.setdefault(
                     id(posterior), (len(posterior_keys), posterior)
@@ -391,6 +415,10 @@ def save_checkpoint(
         )
 
     container = {
+        "n_levels": len(posteriors) if posteriors is not None else None,
+        "likelihood_biases": {
+            key: _get_likelihood_bias(posterior) for key, posterior in enumerate(posteriors)
+        },
         "format": _FORMAT,
         "format_version": _FORMAT_VERSION,
         "version": __version__,
@@ -432,6 +460,7 @@ def load_checkpoint(path, posteriors=None):
     ----------
     dict
         The checkpoint, with keys 'version' (of tinyDA that wrote it),
+        'posteriors' (of the run, coarsest first),
         'sampler' ('MH', 'DA' or 'MLDA'), 'settings', 'chains' (the chain
         objects, None for chains that were not started), 'pending' (what
         is needed to start those), 'failed_chain', 'error' and 'traceback'
@@ -462,7 +491,7 @@ def load_checkpoint(path, posteriors=None):
     else:
         if not isinstance(posteriors, (list, tuple)):
             posteriors = [posteriors]
-        n_levels = 1 + max(
+        n_levels = container.get("n_levels") or 1 + max(
             (level for key in info for level in info[key]["levels"]), default=0
         )
         if len(posteriors) != n_levels:
@@ -480,6 +509,13 @@ def load_checkpoint(path, posteriors=None):
                 loaded.append(
                     MissingPosterior(key, (), "not the posterior of a level")
                 )
+
+        # the state of the adaptive error models is kept in the likelihoods
+        # (the bias), which were replaced, so it is set again.
+        for key, bias in container.get("likelihood_biases", {}).items():
+            likelihood = getattr(loaded[key], "likelihood", None)
+            if bias is not None and callable(getattr(likelihood, "set_bias", None)):
+                likelihood.set_bias(*bias)
 
     body = _CheckpointUnpickler(io.BytesIO(container["body"]), loaded).load()
 

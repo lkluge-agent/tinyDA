@@ -4,7 +4,22 @@ import os
 # test helper modules (e.g. failing_models) to unpickle test models. They
 # inherit the environment of the first process that starts Ray, so the
 # tests directory is put on PYTHONPATH before any test runs.
+# The repository root is added as well, so that the workers find tinyDA when
+# it is not installed, also though the tests run in temporary directories.
 _tests_dir = os.path.dirname(os.path.abspath(__file__))
-_python_path = os.environ.get("PYTHONPATH", "")
-if _tests_dir not in _python_path.split(os.pathsep):
-    os.environ["PYTHONPATH"] = os.pathsep.join(p for p in (_tests_dir, _python_path) if p)
+_root_dir = os.path.dirname(_tests_dir)
+_python_path = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+for _dir in (_root_dir, _tests_dir):
+    if _dir not in _python_path:
+        _python_path.insert(0, _dir)
+os.environ["PYTHONPATH"] = os.pathsep.join(p for p in _python_path if p)
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _run_in_tmp_path(tmp_path, monkeypatch):
+    """tinyDA.sample() saves a checkpoint in the working directory when
+    sampling stops early; keep those out of the repository."""
+    monkeypatch.chdir(tmp_path)

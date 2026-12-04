@@ -846,8 +846,37 @@ For each case, check that:
    * The shared test helpers moved to `tests/chain_helpers.py`.
    * Found, not fixed (not part of this branch): adaptive `CrankNicolson` can
      scale beyond 1, which gives NaN proposals (seen with MLDA).
-6. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
-   and E.
+6. **Done.** `resume()` for sequential MH/DA/MLDA, saving from `sample()`, and
+   `checkpoint_interval`, with tests D and E (`tests/test_resume.py`). Notes:
+   * `sample()` takes `on_model_failure` = "reject" / "checkpoint" / "raise",
+     `checkpoint_path` (default "tinyDA_checkpoint.pkl", None saves nothing)
+     and `checkpoint_interval`. The chains themselves only reject or raise;
+     a raised failure stops the run, which saves and then warns and returns
+     the samples so far ("checkpoint", and "reject" after
+     `max_consecutive_failures`), or raises `SamplingInterrupted` ("raise",
+     with the model error as `__cause__`).
+   * The three sequential helpers are replaced by `_SequentialRun`, which
+     builds each chain when it is its turn, so chains that were not started
+     are saved as pending entries (initial parameters, proposal, stream) and
+     built on resume. A chain whose initial point fails stays pending.
+   * Periodic checkpoints use a new `callback` of the chains' `sample()`,
+     called after each complete iteration, with the chain's stream brought up
+     to date (`sync_chain_rng`). With an interval, a final, complete
+     checkpoint is written at the end. Parallel mode warns and ignores it
+     until step 8.
+   * The checkpoint also saves the run's posteriors (so a run that stopped
+     before any chain started can be resumed) and the last `set_bias`
+     arguments of each likelihood: recomputing the bias from the bias objects
+     would not be exact for MLDA, where the coarsest level uses the finer
+     biases of an earlier step. Given posteriors get the saved bias.
+   * `resume()` options: `posteriors`, `iterations` (a new target),
+     `restore_rng`/`seed`, `on_model_failure`, `max_consecutive_failures`,
+     `checkpoint_path` (default: the file being resumed) and
+     `checkpoint_interval`. The count of failures in a row starts from 0.
+     It raises a clear error for missing posteriors, and for MultipleTry and
+     DREAM (reconnecting comes in step 8). Parallel resume comes in step 8.
+   * Tests run in a temporary working directory (`conftest.py`), with the
+     repository root on `PYTHONPATH` for the Ray workers.
 7. Signal handling (`_GracefulInterrupt`), with tests H.
 8. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
    `MultipleTry` / `DREAM`, with tests F and test 42.

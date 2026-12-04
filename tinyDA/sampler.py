@@ -1,5 +1,7 @@
 # external imports
 import copy
+import os
+import time
 import warnings
 from itertools import compress
 import scipy.stats as stats
@@ -8,8 +10,21 @@ import scipy.stats as stats
 from .chain import *
 from .proposal import *
 from .distributions import *
-from .failures import ON_MODEL_FAILURE_OPTIONS
+from .exceptions import ModelEvaluationError, SamplingInterrupted
+from .checkpoint import (
+    save_checkpoint,
+    load_checkpoint,
+    checkpoint_to_result,
+    get_posteriors,
+    iterations_completed,
+)
 from .rng import spawn_chain_states
+
+# what tinyDA.sample() can do when a model evaluation fails.
+ON_MODEL_FAILURE_OPTIONS = ("reject", "checkpoint", "raise")
+
+# the default path of checkpoints.
+DEFAULT_CHECKPOINT_PATH = "tinyDA_checkpoint.pkl"
 
 # check if ray is available and set a flag.
 try:
@@ -37,6 +52,8 @@ def sample(
     max_consecutive_failures=3,
     max_initial_draws=10,
     seed=None,
+    checkpoint_path=DEFAULT_CHECKPOINT_PATH,
+    checkpoint_interval=None,
 ):
     """Returns MCMC samples given a tinyDA.Posterior and a tinyDA.Proposal.
     This function takes as input a tinyDA.Posterior instance, or a list of
@@ -109,21 +126,31 @@ def sample(
     on_model_failure : str, optional
         What to do when a model or likelihood evaluation fails, i.e. when
         the model raises an exception or returns None, or when the
-        likelihood raises an exception or is NaN. 'reject' (default)
-        treats the proposal as extremely unlikely (posterior -inf), so it
-        is rejected, and records it in the 'failed_evaluations' of the
-        output. 'raise' stops sampling with tinyDA.ModelEvaluationError.
-        Note that rejecting failures samples the posterior restricted to
-        where the model works. If the failure probability depends on the
-        parameters, the result is biased away from where failures are
-        likely; check 'failed_evaluations'.
+        likelihood raises an exception or is NaN.
+        'reject' (default) treats the proposal as extremely unlikely
+        (posterior -inf), so it is rejected, and records it in the
+        'failed_evaluations' of the output. Note that rejecting failures
+        samples the posterior restricted to where the model works. If the
+        failure probability depends on the parameters, the result is
+        biased away from where failures are likely; check
+        'failed_evaluations'.
+        'checkpoint' stops sampling, saves the state of all chains to
+        checkpoint_path, warns, and returns the samples so far (with
+        'status': 'incomplete'). Sampling can be continued with
+        tinyDA.resume(checkpoint_path).
+        'raise' stops and saves in the same way, then raises
+        tinyDA.SamplingInterrupted, which holds the path and the samples
+        so far, and has the tinyDA.ModelEvaluationError as its cause.
+        A failing chain is rolled back to its last complete iteration, so
+        the checkpoint never holds an unfinished iteration. In parallel
+        mode, failures are not saved yet; sampling stops with the error.
     max_consecutive_failures : int or None, optional
         With on_model_failure='reject', how many model evaluations of a
-        chain may fail in a row, on any level, before sampling stops with
-        tinyDA.ConsecutiveFailuresError. This usually means that the model
-        or the computing environment is broken. Ordinary rejections do not
-        count, and any successful evaluation resets the count. Default is
-        3. None means there is no limit.
+        chain may fail in a row, on any level, before sampling stops and
+        saves as with on_model_failure='checkpoint'. This usually means
+        that the model or the computing environment is broken. Ordinary
+        rejections do not count, and any successful evaluation resets the
+        count. Default is 3. None means there is no limit.
     max_initial_draws : int, optional
         With on_model_failure='reject' and no initial_parameters, how many
         initial points to draw from the prior for each chain until the
@@ -140,6 +167,21 @@ def sample(
         Priors with their own random_state, and randomness inside the
         model, are not covered. With the DREAM proposal, parallel chains
         share an archive, so parallel runs are not reproducible.
+    checkpoint_path : str, os.PathLike or None, optional
+        Where the state of the sampler is saved when sampling stops early
+        (see on_model_failure) or periodically (see checkpoint_interval).
+        Default is 'tinyDA_checkpoint.pkl' in the working directory. None
+        means nothing is saved. No file is written if sampling finishes
+        without stopping and checkpoint_interval is None.
+    checkpoint_interval : float or None, optional
+        If given, the state of the sampler is also saved every
+        checkpoint_interval seconds (after the iteration that passes the
+        interval), and once more when sampling has finished. This is the
+        only protection against the process being killed without warning
+        (e.g. SIGKILL at the end of a job's wall time, or a node failure).
+        Saving takes time, so choose an interval that is long compared to
+        an iteration, e.g. 1800 for a model that runs for minutes. Default
+        is None (off). Only for sequential sampling for now.
 
     Returns
     ----------
@@ -155,7 +197,11 @@ def sample(
         dict with a list of the failed model evaluations of each chain
         (key: chain index); see tinyDA.failures.FailureTracker. The key
         'seed' holds the seed, which reproduces the run when it is passed
-        as seed.
+        as seed. If sampling stopped early, the dict holds the samples so
+        far (see tinyDA.checkpoint_to_result(), each level cut to its
+        shortest chain), with the additional keys 'status' ('incomplete'),
+        'iterations_completed', 'iterations_target', 'chain_indices',
+        'checkpoint_path' and 'error'.
     """
 
     if on_model_failure not in ON_MODEL_FAILURE_OPTIONS:
@@ -167,11 +213,12 @@ def sample(
     if max_consecutive_failures is not None and max_consecutive_failures < 1:
         raise ValueError("max_consecutive_failures must be at least 1, or None.")
 
-    failure_options = {
-        "on_model_failure": on_model_failure,
-        "max_consecutive_failures": max_consecutive_failures,
-        "max_initial_draws": max_initial_draws,
-    }
+    if checkpoint_interval is not None and checkpoint_interval < 0:
+        raise ValueError("checkpoint_interval must be a number of seconds, or None.")
+
+    failure_options = _chain_failure_options(
+        on_model_failure, max_consecutive_failures, max_initial_draws
+    )
 
     # give each chain its own random number stream. this is the only use of
     # the global numpy generator in tinyDA.sample() (when seed is None).
@@ -292,137 +339,105 @@ def sample(
             "Prior logpdf method must output a float."
         )
 
-    # start the appropriate sampling algorithm.
-    # "vanilla" MCMC
-    if n_levels == 1:
-        # sequential sampling.
-        if not ray_is_available or n_chains == 1 or force_sequential:
-            samples = _sample_sequential(
-                posteriors,
-                proposal,
-                iterations,
-                n_chains,
-                initial_parameters,
-                failure_options,
-                rng_states,
-            )
-        # parallel sampling.
-        else:
-            samples = _sample_parallel(
-                posteriors,
-                proposal,
-                iterations,
-                n_chains,
-                initial_parameters,
-                force_progress_bar,
-                failure_options,
-                rng_states,
-            )
-
-    # delayed acceptance MCMC.
-    elif n_levels == 2:
-        # sequential sampling.
-        if not ray_is_available or n_chains == 1 or force_sequential:
-            samples = _sample_sequential_da(
-                posteriors,
-                proposal,
-                iterations,
-                n_chains,
-                initial_parameters,
-                subchain_length,
-                randomize_subchain_length,
-                adaptive_error_model,
-                store_coarse_chain,
-                failure_options,
-                rng_states,
-            )
-        # parallel sampling.
-        else:
-            samples = _sample_parallel_da(
-                posteriors,
-                proposal,
-                iterations,
-                n_chains,
-                initial_parameters,
-                subchain_length,
-                randomize_subchain_length,
-                adaptive_error_model,
-                store_coarse_chain,
-                force_progress_bar,
-                failure_options,
-                rng_states,
-            )
-
-    elif n_levels > 2:
+    if n_levels > 2:
         if isinstance(subchain_length, list):
             subchain_lengths = subchain_length
         elif isinstance(subchain_length, int):
             subchain_lengths = [subchain_length] * (len(posteriors) - 1)
 
-        # sequential sampling.
-        if not ray_is_available or n_chains == 1 or force_sequential:
-            samples = _sample_sequential_mlda(
-                posteriors,
-                proposal,
-                iterations,
-                n_chains,
-                initial_parameters,
-                subchain_lengths,
-                randomize_subchain_length,
-                adaptive_error_model,
-                store_coarse_chain,
-                failure_options,
-                rng_states,
-            )
-        # parallel sampling.
-        else:
-            samples = _sample_parallel_mlda(
-                posteriors,
-                proposal,
-                iterations,
-                n_chains,
-                initial_parameters,
-                subchain_lengths,
-                randomize_subchain_length,
-                adaptive_error_model,
-                store_coarse_chain,
-                force_progress_bar,
-                failure_options,
-                rng_states,
-            )
+    sampler = {1: "MH", 2: "DA"}.get(n_levels, "MLDA")
+    sequential = not ray_is_available or n_chains == 1 or force_sequential
+
+    # sequential sampling, which can stop and save, see _SequentialRun.
+    if sequential:
+        settings = {
+            "sampler": sampler,
+            "levels": n_levels,
+            "iterations": iterations,
+            "n_chains": n_chains,
+            "randomize_subchain_length": randomize_subchain_length,
+            "adaptive_error_model": adaptive_error_model,
+            "store_coarse_chain": store_coarse_chain,
+            "on_model_failure": on_model_failure,
+            "max_consecutive_failures": max_consecutive_failures,
+            "max_initial_draws": max_initial_draws,
+            "checkpoint_path": checkpoint_path,
+            "checkpoint_interval": checkpoint_interval,
+            "force_sequential": force_sequential,
+            "force_progress_bar": force_progress_bar,
+        }
+        if sampler == "DA":
+            settings["subchain_length"] = subchain_length
+        elif sampler == "MLDA":
+            settings["subchain_lengths"] = subchain_lengths
+
+        # the chains are built when it is their turn, from these.
+        pending = [
+            {
+                "chain": i,
+                "initial_parameters": initial_parameters[i],
+                "proposal": proposal[i],
+                "rng_state": rng_states[i],
+            }
+            for i in range(n_chains)
+        ]
+
+        run = _SequentialRun(
+            posteriors, settings, [None] * n_chains, pending, seed
+        )
+        return run.run()
+
+    if checkpoint_interval is not None:
+        warnings.warn(
+            " checkpoint_interval is not supported in parallel mode yet, and is ignored."
+        )
+
+    # parallel sampling.
+    if sampler == "MH":
+        samples = _sample_parallel(
+            posteriors,
+            proposal,
+            iterations,
+            n_chains,
+            initial_parameters,
+            force_progress_bar,
+            failure_options,
+            rng_states,
+        )
+    elif sampler == "DA":
+        samples = _sample_parallel_da(
+            posteriors,
+            proposal,
+            iterations,
+            n_chains,
+            initial_parameters,
+            subchain_length,
+            randomize_subchain_length,
+            adaptive_error_model,
+            store_coarse_chain,
+            force_progress_bar,
+            failure_options,
+            rng_states,
+        )
+    else:
+        samples = _sample_parallel_mlda(
+            posteriors,
+            proposal,
+            iterations,
+            n_chains,
+            initial_parameters,
+            subchain_lengths,
+            randomize_subchain_length,
+            adaptive_error_model,
+            store_coarse_chain,
+            force_progress_bar,
+            failure_options,
+            rng_states,
+        )
 
     samples["seed"] = seed
 
     return samples
-
-
-def _sample_sequential(
-    posteriors,
-    proposal,
-    iterations,
-    n_chains,
-    initial_parameters,
-    failure_options,
-    rng_states,
-):
-    """Helper function for tinyDA.sample()"""
-
-    # initialise the chains and sample, sequentially.
-    chains = []
-    for i in range(n_chains):
-        print("Sampling chain {}/{}".format(i + 1, n_chains))
-        chains.append(
-            Chain(
-                posteriors[0],
-                proposal[i],
-                initial_parameters[i],
-                **failure_options,
-                rng_state=rng_states[i],
-            )
-        )
-        chains[i].sample(iterations)
-
-    return _get_result_mh(chains, iterations)
 
 
 def _sample_parallel(
@@ -467,46 +482,6 @@ def _get_failed_evaluations(chains):
             i: chain.failed_evaluations for i, chain in enumerate(chains)
         }
     }
-
-
-def _sample_sequential_da(
-    posteriors,
-    proposal,
-    iterations,
-    n_chains,
-    initial_parameters,
-    subchain_length,
-    randomize_subchain_length,
-    adaptive_error_model,
-    store_coarse_chain,
-    failure_options,
-    rng_states,
-):
-    """Helper function for tinyDA.sample()"""
-
-    # initialise the chains and sample, sequentially.
-    chains = []
-    for i in range(n_chains):
-        print("Sampling chain {}/{}".format(i + 1, n_chains))
-        chains.append(
-            DAChain(
-                posteriors[0],
-                posteriors[1],
-                proposal[i],
-                subchain_length,
-                randomize_subchain_length,
-                initial_parameters[i],
-                adaptive_error_model,
-                store_coarse_chain,
-                **failure_options,
-                rng_state=rng_states[i],
-            )
-        )
-        chains[i].sample(iterations)
-
-    result = _get_result_da(chains, iterations, subchain_length, store_coarse_chain)
-
-    return result
 
 
 def _sample_parallel_da(
@@ -594,49 +569,6 @@ def _get_result_da(
         **chains_promoted_coarse,
         **_get_failed_evaluations(chains),
     }
-
-
-def _sample_sequential_mlda(
-    posteriors,
-    proposal,
-    iterations,
-    n_chains,
-    initial_parameters,
-    subchain_lengths,
-    randomize_subchain_length,
-    adaptive_error_model,
-    store_coarse_chain,
-    failure_options,
-    rng_states,
-):
-    """Helper function for tinyDA.sample()"""
-
-    levels = len(posteriors)
-
-    # initialise the chains and sample, sequentially.
-    chains = []
-    for i in range(n_chains):
-        print("Sampling chain {}/{}".format(i + 1, n_chains))
-        chains.append(
-            MLDAChain(
-                posteriors,
-                proposal[i],
-                subchain_lengths,
-                randomize_subchain_length,
-                initial_parameters[i],
-                adaptive_error_model,
-                store_coarse_chain,
-                **failure_options,
-                rng_state=rng_states[i],
-            )
-        )
-        chains[i].sample(iterations)
-
-    result = _get_result_mlda(
-        chains, levels, iterations, subchain_lengths, randomize_subchain_length, store_coarse_chain
-    )
-
-    return result
 
 
 def _sample_parallel_mlda(
@@ -729,3 +661,418 @@ def _get_result_mlda(
         _current = [chain.proposal for chain in _current]
 
     return {**info, **chains_all, **_get_failed_evaluations(chains)}
+
+
+# --------------------------------------------------------------------------------------------
+# sequential runs that can stop, save and be resumed
+
+
+def _chain_failure_options(on_model_failure, max_consecutive_failures, max_initial_draws):
+    """Returns the failure options of the chains for the options of
+    tinyDA.sample(): the chains reject failed evaluations, or raise them,
+    which stops the run."""
+
+    return {
+        "on_model_failure": "reject" if on_model_failure == "reject" else "raise",
+        "max_consecutive_failures": max_consecutive_failures,
+        "max_initial_draws": max_initial_draws,
+    }
+
+
+def _build_chain(posteriors, settings, entry):
+    """Builds a chain that has not been started, from the settings of the
+    run and its pending entry (initial parameters, proposal, stream)."""
+
+    options = _chain_failure_options(
+        settings["on_model_failure"],
+        settings["max_consecutive_failures"],
+        settings["max_initial_draws"],
+    )
+
+    # a copy, so that the saved proposal stays as it was if the chain cannot
+    # be built (e.g. the model fails at the initial parameters).
+    proposal = copy.deepcopy(entry["proposal"])
+    sampler = settings["sampler"]
+
+    if sampler == "MH":
+        return Chain(
+            posteriors[0],
+            proposal,
+            entry["initial_parameters"],
+            **options,
+            rng_state=entry["rng_state"],
+        )
+    if sampler == "DA":
+        return DAChain(
+            posteriors[0],
+            posteriors[1],
+            proposal,
+            settings["subchain_length"],
+            settings["randomize_subchain_length"],
+            entry["initial_parameters"],
+            settings["adaptive_error_model"],
+            settings["store_coarse_chain"],
+            **options,
+            rng_state=entry["rng_state"],
+        )
+    return MLDAChain(
+        posteriors,
+        proposal,
+        settings["subchain_lengths"],
+        settings["randomize_subchain_length"],
+        entry["initial_parameters"],
+        settings["adaptive_error_model"],
+        settings["store_coarse_chain"],
+        **options,
+        rng_state=entry["rng_state"],
+    )
+
+
+def _complete_result(sampler, settings, chains):
+    """The output of tinyDA.sample() for chains that have all finished."""
+
+    iterations = settings["iterations"]
+    if sampler == "MH":
+        return _get_result_mh(chains, iterations)
+    if sampler == "DA":
+        return _get_result_da(
+            chains, iterations, settings["subchain_length"], settings["store_coarse_chain"]
+        )
+    return _get_result_mlda(
+        chains,
+        settings["levels"],
+        iterations,
+        settings["subchain_lengths"],
+        settings["randomize_subchain_length"],
+        settings["store_coarse_chain"],
+    )
+
+
+class _SequentialRun:
+    """Samples the chains of a run one after another. If a chain stops
+    because a model evaluation failed, the state of all chains is saved to
+    a checkpoint, from which tinyDA.resume() continues. Optionally, the
+    state is also saved periodically.
+
+    Attributes
+    ----------
+    posteriors : list
+        The posteriors, coarsest first.
+    settings : dict
+        The settings of the run (see tinyDA.sample()).
+    chains : list
+        The chain objects, None for chains that have not been started.
+    pending : list
+        For each chain that has not been started, a dict with its index
+        ('chain'), 'initial_parameters', 'proposal' and 'rng_state'.
+    seed :
+        The seed of the run.
+    """
+
+    def __init__(self, posteriors, settings, chains, pending, seed):
+        self.posteriors = posteriors
+        self.settings = settings
+        self.chains = chains
+        self.pending = pending
+        self.seed = seed
+        self.saved = False
+        self._last_save = time.monotonic()
+
+    @property
+    def checkpoint_path(self):
+        return self.settings.get("checkpoint_path")
+
+    @property
+    def checkpoint_interval(self):
+        if self.checkpoint_path is None:
+            return None
+        return self.settings.get("checkpoint_interval")
+
+    def save(self, failed_chain=None, error=None):
+        if self.checkpoint_path is None:
+            return None
+        path = save_checkpoint(
+            self.checkpoint_path,
+            self.chains,
+            iterations=self.settings["iterations"],
+            pending=self.pending,
+            settings=self.settings,
+            failed_chain=failed_chain,
+            error=error,
+            seed=self.seed,
+            posteriors=self.posteriors,
+        )
+        self.saved = True
+        self._last_save = time.monotonic()
+        return path
+
+    def _save_periodically(self, chain):
+        if time.monotonic() - self._last_save >= self.checkpoint_interval:
+            self.save()
+
+    def run(self):
+        """Samples all chains to the target number of iterations, and
+        returns the output of tinyDA.sample()."""
+
+        iterations = self.settings["iterations"]
+        n_chains = len(self.chains)
+        callback = (
+            self._save_periodically if self.checkpoint_interval is not None else None
+        )
+
+        for i in range(n_chains):
+            chain = self.chains[i]
+            if chain is not None and iterations_completed(chain) >= iterations:
+                continue
+
+            print("Sampling chain {}/{}".format(i + 1, n_chains))
+
+            if chain is None:
+                entry = next(entry for entry in self.pending if entry["chain"] == i)
+                try:
+                    chain = _build_chain(self.posteriors, self.settings, entry)
+                except ModelEvaluationError as error:
+                    return self.stop(i, error)
+                self.chains[i] = chain
+                self.pending.remove(entry)
+
+            remaining = iterations - iterations_completed(chain)
+            if remaining > 0:
+                try:
+                    chain.sample(remaining, callback=callback)
+                except ModelEvaluationError as error:
+                    return self.stop(i, error)
+
+        # a periodic checkpoint is brought up to date, so that it does not
+        # look unfinished.
+        if self.checkpoint_interval is not None:
+            self.save()
+
+        result = _complete_result(self.settings["sampler"], self.settings, self.chains)
+        result["seed"] = self.seed
+        return result
+
+    def stop(self, failed_chain, error):
+        """Saves the state after chain failed_chain stopped with the given
+        error, and warns and returns the samples so far, or raises
+        tinyDA.SamplingInterrupted (on_model_failure='raise')."""
+
+        path = self.save(failed_chain, error)
+
+        if any(chain is not None for chain in self.chains):
+            result = checkpoint_to_result(
+                {
+                    "sampler": self.settings["sampler"],
+                    "settings": self.settings,
+                    "chains": self.chains,
+                    "seed": self.seed,
+                }
+            )
+        else:
+            # no chain could be started.
+            result = {
+                "sampler": self.settings["sampler"],
+                "n_chains": 0,
+                "failed_evaluations": {},
+                "status": "incomplete",
+                "iterations_completed": [0] * len(self.chains),
+                "iterations_target": self.settings["iterations"],
+                "chain_indices": [],
+                "seed": self.seed,
+            }
+        result["checkpoint_path"] = path
+        result["error"] = error
+
+        message = "Sampling stopped: chain {} failed ({}: {}).".format(
+            failed_chain, type(error).__name__, error
+        )
+        if path is not None:
+            message += (
+                " The state of the sampler was saved to {}; continue with "
+                "tinyDA.resume({!r}).".format(path, os.fspath(path))
+            )
+
+        if self.settings["on_model_failure"] == "raise":
+            raise SamplingInterrupted(message, path, result) from error
+
+        warnings.warn(message)
+        return result
+
+
+class _Keep:
+    def __repr__(self):
+        return "<as saved>"
+
+
+# default of the arguments of tinyDA.resume() that keep the saved setting.
+_KEEP = _Keep()
+
+
+def resume(
+    checkpoint,
+    posteriors=None,
+    iterations=None,
+    restore_rng=True,
+    seed=None,
+    on_model_failure=None,
+    max_consecutive_failures=_KEEP,
+    checkpoint_path=_KEEP,
+    checkpoint_interval=_KEEP,
+):
+    """Continues sampling from a checkpoint, written by tinyDA.sample() when
+    sampling stopped early (or periodically), or by tinyDA.save_checkpoint().
+    The chains continue exactly where they stopped: with the same samples,
+    the same (adapted) proposals and error models, and the same random
+    number streams, so the result is the same as if sampling had never
+    stopped, provided the failure does not happen again.
+
+    Parameters
+    ----------
+    checkpoint : str, os.PathLike or dict
+        The checkpoint file, or a checkpoint loaded by
+        tinyDA.load_checkpoint().
+    posteriors : list, tinyDA.Posterior or None, optional
+        The posteriors, coarsest first, as passed to tinyDA.sample(). They
+        replace the saved ones, e.g. to fix a model, and are needed if a
+        posterior could not be saved. The state of adaptive error models
+        is carried over. Default is None, which uses the saved posteriors.
+    iterations : int or None, optional
+        The number of iterations each chain should have in the end. Default
+        is None, which keeps the target of the run.
+    restore_rng : bool, optional
+        If True (default), the chains continue their saved random number
+        streams, so the failed proposal is proposed again. If False, the
+        chains that have not finished get new streams (from seed), e.g. if
+        the model fails at that proposal every time.
+    seed : int, list of int or None, optional
+        The seed of the new streams if restore_rng is False.
+    on_model_failure : str or None, optional
+        See tinyDA.sample(). Default is None, which keeps the setting of the
+        run.
+    max_consecutive_failures : int or None, optional
+        See tinyDA.sample(). Default is the setting of the run. The count
+        of failures in a row starts again from 0.
+    checkpoint_path : str, os.PathLike or None, optional
+        Where to save if sampling stops again. Default is the checkpoint
+        file that is resumed, or the setting of the run if a loaded
+        checkpoint is given.
+    checkpoint_interval : float or None, optional
+        See tinyDA.sample(). Default is the setting of the run.
+
+    Returns
+    ----------
+    dict
+        The output of tinyDA.sample(), for all chains.
+    """
+
+    if isinstance(checkpoint, dict):
+        if posteriors is not None:
+            raise ValueError(
+                "To give posteriors, pass the path of the checkpoint, not a loaded checkpoint."
+            )
+        path = None
+    else:
+        path = checkpoint
+        checkpoint = load_checkpoint(path, posteriors=posteriors)
+
+    if checkpoint["missing_posteriors"]:
+        raise ValueError(
+            "The posterior(s) of level(s) {} could not be saved in the checkpoint. "
+            "Pass all posteriors to tinyDA.resume(), coarsest first.".format(
+                checkpoint["missing_posteriors"]
+            )
+        )
+
+    settings = dict(checkpoint["settings"])
+    chains = list(checkpoint["chains"])
+    pending = list(checkpoint["pending"])
+    sampler = checkpoint["sampler"]
+
+    # settings that tinyDA.save_checkpoint() could not read from the chains.
+    started = [chain for chain in chains if chain is not None]
+    settings.setdefault("on_model_failure", "reject")
+    settings.setdefault("max_consecutive_failures", 3)
+    settings.setdefault("max_initial_draws", 10)
+    settings.setdefault("checkpoint_path", DEFAULT_CHECKPOINT_PATH)
+    settings.setdefault("checkpoint_interval", None)
+    if settings.get("iterations") is None and iterations is None:
+        raise ValueError("The checkpoint has no target number of iterations; pass iterations.")
+
+    # new settings.
+    if iterations is not None:
+        settings["iterations"] = iterations
+    if on_model_failure is not None:
+        if on_model_failure not in ON_MODEL_FAILURE_OPTIONS:
+            raise ValueError(
+                "on_model_failure must be one of {}, not {!r}.".format(
+                    ON_MODEL_FAILURE_OPTIONS, on_model_failure
+                )
+            )
+        settings["on_model_failure"] = on_model_failure
+    if max_consecutive_failures is not _KEEP:
+        if max_consecutive_failures is not None and max_consecutive_failures < 1:
+            raise ValueError("max_consecutive_failures must be at least 1, or None.")
+        settings["max_consecutive_failures"] = max_consecutive_failures
+    if checkpoint_path is not _KEEP:
+        settings["checkpoint_path"] = checkpoint_path
+    elif path is not None:
+        settings["checkpoint_path"] = path
+    if checkpoint_interval is not _KEEP:
+        settings["checkpoint_interval"] = checkpoint_interval
+
+    # the posteriors, coarsest first, for the chains that are not started.
+    if posteriors is None:
+        posteriors = checkpoint.get("posteriors")
+        if posteriors is None and started:
+            posteriors = get_posteriors(started[0])
+    elif not isinstance(posteriors, (list, tuple)):
+        posteriors = [posteriors]
+    if posteriors is None:
+        raise ValueError("The checkpoint has no posteriors; pass them to tinyDA.resume().")
+    posteriors = list(posteriors)
+
+    for chain in started:
+        _check_resumable(chain)
+
+    # the chains continue, as far as the failure handling goes, as new.
+    options = _chain_failure_options(
+        settings["on_model_failure"],
+        settings["max_consecutive_failures"],
+        settings["max_initial_draws"],
+    )
+    for chain in started:
+        chain.failure = None
+        chain.failures.on_model_failure = options["on_model_failure"]
+        chain.failures.max_consecutive_failures = options["max_consecutive_failures"]
+        chain.failures.consecutive_failures = 0
+        chain.failures.recent_failures = []
+
+    # new random number streams.
+    if not restore_rng:
+        _, states = spawn_chain_states(seed, len(chains))
+        for i, chain in enumerate(chains):
+            if chain is not None and iterations_completed(chain) < settings["iterations"]:
+                chain._rng_state = states[i]
+        for entry in pending:
+            entry["rng_state"] = states[entry["chain"]]
+
+    run = _SequentialRun(posteriors, settings, chains, pending, checkpoint.get("seed"))
+    return run.run()
+
+
+def _check_resumable(chain):
+    """Proposals that use Ray (MultipleTry, DREAM) lose their connections
+    in a checkpoint. Reconnecting them is not supported yet."""
+
+    proposal = chain.proposal
+    while hasattr(proposal, "is_local"):  # MLDA levels
+        proposal = proposal.proposal
+
+    if isinstance(getattr(proposal, "posteriors", None), list) and None in proposal.posteriors:
+        raise NotImplementedError(
+            "Resuming a chain with a MultipleTry proposal is not supported yet."
+        )
+    if hasattr(proposal, "archive_reference") and proposal.archive_reference is None:
+        raise NotImplementedError(
+            "Resuming a chain with a DREAM proposal is not supported yet."
+        )

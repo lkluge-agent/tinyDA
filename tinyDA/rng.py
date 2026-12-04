@@ -93,6 +93,15 @@ def chain_rng(chain):
         np.random.set_state(global_state)
 
 
+def sync_chain_rng(chain):
+    """While a chain samples, its stream is in the global generator, and its
+    _rng_state is out of date. This brings _rng_state up to date, e.g.
+    before the chain is saved. Call it only inside chain_rng(chain)."""
+
+    if getattr(chain, "_rng_state", None) is not None:
+        chain._rng_state = np.random.get_state()
+
+
 def with_chain_rng(method):
     """Decorator for chain methods that draw random numbers, so that they
     use the chain's own stream (see chain_rng())."""

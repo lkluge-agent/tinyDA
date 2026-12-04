@@ -41,17 +41,22 @@ PROPOSALS = {
 }
 
 
+def make_posteriors(models, adaptive_error_model=None):
+    """One posterior per model, coarsest first."""
+    prior = multivariate_normal(mean=np.zeros(2), cov=np.eye(2))
+    n = len(models)
+    likelihood = AdaptiveGaussianLogLike if adaptive_error_model else DefaultGaussianLogLike
+    return [
+        Posterior(prior, likelihood(DATA, 0.05 * (n - i) * np.eye(2)), model)
+        for i, model in enumerate(models)
+    ]
+
+
 def build(kind, models, proposal="grw", rng_state=None, adaptive_error_model=None, **kwargs):
     """Builds a chain with fresh posteriors (one per model, coarsest first)
     and a fresh proposal."""
 
-    prior = multivariate_normal(mean=np.zeros(2), cov=np.eye(2))
-    n = len(models)
-    likelihood = AdaptiveGaussianLogLike if adaptive_error_model else DefaultGaussianLogLike
-    posteriors = [
-        Posterior(prior, likelihood(DATA, 0.05 * (n - i) * np.eye(2)), model)
-        for i, model in enumerate(models)
-    ]
+    posteriors = make_posteriors(models, adaptive_error_model)
     proposal = PROPOSALS[proposal]()
     options = dict(rng_state=rng_state, **kwargs)
     if kind == "MH":

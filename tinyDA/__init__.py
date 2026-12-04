@@ -1,6 +1,6 @@
 __version__ = "0.9.7.1"
 
-from .sampler import sample
+from .sampler import sample, resume
 from .chain import *
 from .posterior import *
 from .link import *
