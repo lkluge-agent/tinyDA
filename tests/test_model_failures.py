@@ -281,6 +281,8 @@ def test_exceptions_are_exported():
     assert tda.ModelEvaluationError is ModelEvaluationError
     assert tda.SamplingInterrupted is SamplingInterrupted
     assert tda.FailedLink is FailedLink
+    from tinyDA.exceptions import ConsecutiveFailuresError
+    assert tda.ConsecutiveFailuresError is ConsecutiveFailuresError
 
 
 # --------------------------------------------------------------------------------------------
