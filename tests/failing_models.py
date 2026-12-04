@@ -99,3 +99,27 @@ class RegionMinusInfLikelihood:
         if x[self.index] > self.threshold:
             return -np.inf
         return self.base.loglike(x)
+
+
+class UnpicklableModel:
+    """A working model that cannot be pickled, like a model that holds an
+    open connection to an external code."""
+
+    def __init__(self, base=identity_model):
+        import threading
+
+        self.base = base
+        self.lock = threading.Lock()
+
+    def __call__(self, theta):
+        return self.base(theta)
+
+
+class UnpicklableError(Exception):
+    """An exception that cannot be pickled: it needs two arguments, but only
+    passes one to Exception."""
+
+    def __init__(self, code, detail):
+        super().__init__("code {}: {}".format(code, detail))
+        self.code = code
+        self.detail = detail

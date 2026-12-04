@@ -820,7 +820,32 @@ For each case, check that:
      of the streak, so they are not lost.
    * Fixed: `KernelMALA` without adaptation crashed because `period` was only
      set when adaptive.
-5. `checkpoint.py` save/load and pickling hooks, with tests C.
+5. **Done.** `checkpoint.py`: `save_checkpoint`, `load_checkpoint`,
+   `checkpoint_to_result`, with tests C (`tests/test_checkpoint.py`). Notes:
+   * No `__getstate__` hooks on the chains or proposals. That would also change
+     what Ray sends to the actors (e.g. DREAM needs its archive handle there).
+     Instead, the checkpoint pickler stores references (`persistent_id`):
+     * posteriors are pickled on their own, all together if possible, else one
+       by one. One that cannot be pickled is left out with a warning, and
+       loads as a `MissingPosterior` placeholder. `load_checkpoint(path,
+       posteriors=[...])` puts given posteriors in its place, and everywhere
+       else a chain refers to them (e.g. `MALA.posterior`).
+     * Ray handles (`MultipleTry.posteriors`, DREAM's `archive_reference`) are
+       saved as None. Step 8 reconnects them.
+     * exceptions that cannot be pickled and loaded again become a
+       `SavedError` with their message and traceback.
+   * The body (chains, pending chains, settings) is pickled in one pass, so
+     links shared between lists, levels and chains stay shared.
+   * cloudpickle is used if available (or Ray's copy), so lambdas and local
+     classes can be saved.
+   * Settings are read from the chains (sampler, levels, subchain lengths,
+     store_coarse_chain, ...); `sample()` adds the rest in step 6.
+   * `checkpoint_to_result(trim=True)` cuts each level to its shortest chain so
+     that `to_inference_data` works; not-started chains are left out
+     (`chain_indices`), and `status` says whether the run is complete.
+   * The shared test helpers moved to `tests/chain_helpers.py`.
+   * Found, not fixed (not part of this branch): adaptive `CrankNicolson` can
+     scale beyond 1, which gives NaN proposals (seen with MLDA).
 6. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
    and E.
 7. Signal handling (`_GracefulInterrupt`), with tests H.
