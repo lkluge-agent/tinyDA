@@ -79,12 +79,24 @@ class SamplingInterrupted(Exception):
   `loglike_custom_bias(...)` in `try/except Exception`, and re-raise as
   `ModelEvaluationError(parameters) from e`. `KeyboardInterrupt` and `SystemExit`
   are not caught here.
-* add a `nan_policy` argument to `Posterior.__init__`, either `"reject"` (default:
-  same behaviour as now) or `"raise"`. With `"raise"`, a non-finite likelihood that
-  is not `-inf` raises `ModelEvaluationError`. The default `"reject"` keeps the
-  existing NaN behaviour, including `MultipleTry`.
-* the existing `TypeError("Model output must be a numpy array!")` stays a
-  `TypeError`. It is a programming error, not an evaluation failure.
+* a NaN likelihood or posterior also counts as a failed evaluation. With the
+  default `on_model_failure="reject"` the result is the same as now (NaN already
+  ends up rejected, and `MultipleTry` already maps it to `-inf`), but it is now
+  recorded. A `-inf` likelihood is a valid value and never counts as a failure.
+* a model that returns **nothing** (`None`, or a tuple whose output is `None`)
+  raises `ModelEvaluationError`, not the current `TypeError`. This is the usual
+  symptom when an external code crashes or times out and its output files cannot
+  be read. Any other output that is not an array still raises `TypeError`, since
+  that is a programming error.
+* timeouts: tinyDA does not kill the model itself, because a Python thread cannot
+  be stopped and running every evaluation in a separate process would cost too
+  much. The model wrapper should enforce its own limit (for example
+  `subprocess.run(..., timeout=...)`) and then raise or return `None`. Both count as
+  a failed evaluation. Document this pattern, with an example wrapper for an
+  external code that writes its output to files.
+
+How a failed evaluation is then handled is chosen by `on_model_failure` (see
+2.7): either reject it or stop and save a checkpoint.
 
 ### 2.2 Rolling back each iteration
 
@@ -191,17 +203,22 @@ Public helpers:
 ### 2.4 `tinyDA.sample()` (`tinyDA/sampler.py`)
 
 New keyword arguments, defaults chosen so existing calls behave the same unless a
-failure happens:
+failure or interruption happens:
 
-* `checkpoint_path="tinyDA_checkpoint.pkl"`: where to write on failure
-* `on_failure="checkpoint"`, one of:
-  * `"checkpoint"`: save, warn and return the partial result
-  * `"raise"`: save, then raise `SamplingInterrupted`
-  * `"ignore"`: the old behaviour, with no saving
-* optional and recommended: `checkpoint_every=None`, which saves every N iterations
-  as well. A failure that is not a Python exception (the node is killed, out of
-  memory, wall-time limit) never reaches the `except`. This covers it with the same
-  file format.
+* `on_model_failure`, one of:
+  * `"reject"` (default): treat the failed evaluation as a rejected proposal (see 2.7)
+  * `"checkpoint"`: stop, save, warn and return the partial result
+  * `"raise"`: stop, save, then raise `SamplingInterrupted`
+* `max_consecutive_failures=20` (only with `"reject"`): after this many failures in a
+  row, assume the model or the cluster is broken rather than the parameters, and
+  switch to `"checkpoint"` behaviour
+* `checkpoint_path="tinyDA_checkpoint.pkl"`: where checkpoints are written
+* `checkpoint_interval=None`: save automatically every so many seconds (for example
+  `1800`). A time interval fits better than an iteration count when one evaluation
+  can take minutes. This is the only protection against a hard kill (`SIGKILL`
+  after the wall-time grace period, out of memory, node failure), which Python
+  never gets to see.
+* `handle_signals=True`: catch interruptions and exit gracefully (see 2.8)
 
 Refactor the six `_sample_*` helpers:
 
@@ -276,19 +293,105 @@ To support this, the chain classes get:
 * Docs: a new `docs/modules/checkpoint.rst`, a section in `sampler.rst`, a README
   snippet, and optionally a short example notebook ("Resuming a failed run").
 
+### 2.7 Failed evaluations as rejections (`on_model_failure="reject"`)
+
+This fits models (for example in astrophysics) that sometimes crash or time out,
+where treating those parameters as extremely unlikely is acceptable.
+
+* `Posterior.create_link` catches the `ModelEvaluationError` and returns a
+  `FailedLink`. This is a `Link` subclass with `failed=True`,
+  `likelihood = posterior = -inf`, `model_output=None`, the exception text, and the
+  evaluation time.
+* The chain loops (`Chain`, `DAChain._sample_coarse`, the DA fine step,
+  `MLDAChain.sample`, `MLDA.make_mlda_proposal` and `make_base_proposal`) check
+  `proposal_link.failed` first and set `alpha = 0` without calling
+  `get_acceptance`. This matters because MALA gradients, the state-dependent AEM
+  and similar code would otherwise touch `model_output=None`. Still draw the
+  uniform random number, so that the random-number stream does not depend on
+  failures.
+* A failed link can never be accepted, so it never becomes `chain[-1]`, and the
+  adaptive error model updates (which use `chain[-1].model_output`) never see it.
+  `MultipleTry` already maps `-inf` weights correctly.
+* Bookkeeping: each chain keeps `failed_evaluations`, a list of
+  `(iteration, level, parameters, error, runtime)`. This goes into the result
+  dict (`"failed_evaluations_<i>"`) and the checkpoint, and the progress bar shows a
+  failure counter. The user can then see where in parameter space the model fails.
+* **Initial point**: a failed initial evaluation cannot be rejected. If the
+  starting point was drawn from the prior, draw again (up to `max_initial_draws=10`).
+  If the user supplied it, raise `ModelEvaluationError` with a clear message.
+* **Statistical caveat** (document it): rejecting failures means sampling
+  pi(theta) x P(model succeeds | theta).
+  * If failures are tied to a parameter region (non-physical or unstable
+    parameters), that is a restriction of the posterior to the region where the
+    model works. This is usually what is wanted.
+  * If failures are random and *independent* of theta (for example file-system
+    glitches), the target stays exact: they only make the chain stickier.
+  * If the failure probability *depends* on theta (for example parameter regions
+    where runtimes come close to the time limit), the posterior is biased away from
+    those regions. `failed_evaluations` lets the user check for this.
+
+### 2.8 Graceful exit on interruption
+
+Cover:
+
+* Ctrl-C (`SIGINT`)
+* the scheduler's `SIGTERM`: SLURM sends `SIGTERM` at the wall-time limit, then
+  `SIGKILL` after `KillWait`, which is often only 30 s
+* optionally `SIGUSR1` as an early warning, for example
+  `#SBATCH --signal=B:USR1@600`
+
+Design:
+
+* `sample()` / `resume()` install handlers only while sampling, only in the main
+  thread, and restore the previous handlers afterwards (context manager
+  `_GracefulInterrupt`).
+* **Default (immediate)**: the handler raises an internal `_Interrupted` exception
+  straight away. The chain loops catch it like `ModelEvaluationError`, roll back to
+  the last complete iteration (2.2), save, and return a partial result with
+  `"status": "interrupted"`. Rolling back immediately is the only option that fits
+  a 30 s grace period when one model run takes longer than that.
+* `interrupt_mode="finish_iteration"`: only set a flag, and the loop stops at the next
+  iteration boundary. This is useful with an early-warning signal and a long grace
+  period, because no model run is thrown away.
+* **The interrupted model run is not a failure.** The signal usually also reaches
+  the external model process (same process group), which then dies and makes the
+  wrapper raise or return `None`. If the interrupt flag is set, a
+  `ModelEvaluationError` is treated as part of the interruption: it is rolled back,
+  not rejected and not recorded in `failed_evaluations`.
+* A second signal restores the default handler and re-raises, so the user can
+  still force-quit.
+* The final save must be fast. Pickling is the main cost, so write directly (no
+  `.bak` rotation) on interruption, and document that `store_coarse_chain=False`
+  makes checkpoints much smaller.
+* **Ray (parallel mode)**: a signal reaches the driver, and usually the workers too,
+  so this is best effort. Plan:
+  * make the remote chain actors threaded (`max_concurrency=2`) with
+    `request_stop()` and `get_chain()` methods
+  * on a signal, the driver calls `request_stop()` on every actor
+  * each actor stops at its next iteration boundary, or rolls back
+  * the driver collects the states with a short timeout and saves them
+  * if workers are already gone, fall back to the latest periodic checkpoint
+    (`checkpoint_interval`), so periodic checkpointing is strongly recommended for
+    parallel runs on a cluster
+  * periodic checkpoints in parallel mode use the same `get_chain()` call while the
+    actor keeps sampling. This is safe because the snapshot is taken at an
+    iteration boundary under a lock.
+
 ---
 
 ## 3. Files touched
 
 | File | Change |
 |---|---|
-| `tinyDA/exceptions.py` | **new**: `ModelEvaluationError`, `SamplingInterrupted` |
+| `tinyDA/exceptions.py` | **new**: `ModelEvaluationError`, `SamplingInterrupted`, internal `_Interrupted` |
+| `tinyDA/interrupt.py` | **new**: `_GracefulInterrupt` signal-handling context manager, periodic checkpoint timer |
 | `tinyDA/checkpoint.py` | **new**: save, load, `resume`, `checkpoint_to_result`, pickling helpers |
-| `tinyDA/posterior.py` | wrap model and likelihood calls; `nan_policy` |
-| `tinyDA/chain.py` | `_snapshot` / `_rollback`, try/except in `sample`, failure attributes, `__getstate__` |
-| `tinyDA/proposal.py` | `MLDA._snapshot/_rollback` (recursive); `Proposal._get_state/_set_state`; DREAMZ/KernelMALA archive truncation; `SharedArchiveProposal.__getstate__` |
-| `tinyDA/ray.py` | Remote* catch and return state; parallel failure collection; `MultipleTry.__getstate__` / `_reconnect`; `ArchiveManager.set_archive` |
-| `tinyDA/sampler.py` | new kwargs; per-chain failure handling in the six helpers; partial results |
+| `tinyDA/posterior.py` | wrap model and likelihood calls; `None` output and NaN count as failures; `FailedLink` in reject mode |
+| `tinyDA/link.py` | `failed` attribute, `FailedLink` subclass |
+| `tinyDA/chain.py` | `_snapshot` / `_rollback`, try/except in `sample`, `alpha = 0` for failed links, `failed_evaluations`, failure attributes, `__getstate__` |
+| `tinyDA/proposal.py` | `MLDA._snapshot/_rollback` (recursive); failed-link check in `make_mlda_proposal` / `make_base_proposal`; `Proposal._get_state/_set_state`; DREAMZ/KernelMALA archive truncation; `SharedArchiveProposal.__getstate__` |
+| `tinyDA/ray.py` | Remote* catch and return state; threaded actors with `request_stop()` / `get_chain()`; parallel failure collection; `MultipleTry.__getstate__` / `_reconnect`; `ArchiveManager.set_archive` |
+| `tinyDA/sampler.py` | new kwargs (`on_model_failure`, `max_consecutive_failures`, `checkpoint_path`, `checkpoint_interval`, `handle_signals`, `interrupt_mode`); per-chain failure handling in the six helpers; partial results |
 | `tinyDA/__init__.py` | exports |
 | `docs/…`, `README.md` | documentation |
 | `tests/test_checkpoint.py` | **new**: see below |
@@ -303,6 +406,10 @@ To support this, the chain classes get:
   on the listed call numbers. `fail_on_calls` can be cleared after loading to
   simulate a transient failure. A failing call must not use the RNG.
 * `NaNModel`: returns output that produces a NaN likelihood on call *k*.
+* `NoneModel`: returns `None` on call *k*, like an external code whose output files
+  cannot be read.
+* Groups B to F run with `on_model_failure="checkpoint"`, because the default
+  `"reject"` would not stop the chain.
 * `fail_if(predicate)` model: fails for given parameter regions.
 * Helper `assert_consistent(chain)`: checks list lengths per chain type.
   * MH: `len(chain) == len(accepted)`
@@ -324,9 +431,9 @@ To support this, the chain classes get:
    `__cause__` and `.parameters` set.
 2. A likelihood exception is wrapped the same way, and so is `update_link` /
    `loglike_custom_bias`.
-3. `nan_policy="reject"` (default) returns a link with NaN posterior, as now.
-   `nan_policy="raise"` raises. A `-inf` likelihood never raises.
-4. A model output that is not an array still raises `TypeError`.
+3. A NaN likelihood counts as a failure. A `-inf` likelihood is a normal link.
+4. A `None` output counts as a failure. Any other output that is not an array
+   still raises `TypeError`.
 
 ### B. Rollback consistency (unit level, on chain objects directly)
 
@@ -393,14 +500,14 @@ For each case, check that:
     iteration count.
 20. The same with failure in chain 1 (chain 0 complete). Chain 0 is not sampled
     again (count model calls).
-21. `on_failure="raise"` raises `SamplingInterrupted` with `checkpoint_path` and a
-    partial result. `on_failure="checkpoint"` warns and returns
-    `status == "incomplete"`. `on_failure="ignore"` passes the original exception
-    through.
+21. `on_model_failure="raise"` raises `SamplingInterrupted` with `checkpoint_path`
+    and a partial result. `on_model_failure="checkpoint"` warns and returns
+    `status == "incomplete"`.
 22. No failure: no checkpoint file is written, and the result dict has exactly the
     same keys as before (regression guard). All existing tests still pass.
-23. Optional `checkpoint_every`: the file appears after N iterations and can be
-    resumed.
+23. `checkpoint_interval`: with a slow fake model (`time.sleep`) and a short
+    interval, the file appears during the run. Resuming from it (as if the process
+    had been killed) gives a correct, complete run.
 
 ### F. Parallel mode (`pytest.importorskip("ray")`)
 
@@ -416,32 +523,97 @@ For each case, check that:
 27. `DREAM` with a shared archive: the archive contents are saved and restored to a
     new `ArchiveManager`, and every chain's proposal is linked to it again.
 
+### G. Rejecting failed evaluations (`on_model_failure="reject"`, the default)
+
+28. MH / DA (fine and coarse failure) / MLDA (every level): a failure is never
+    accepted, and the run finishes with the full number of iterations. The list
+    consistency checks still pass.
+29. `failed_evaluations` records the iteration, level, parameters and error, and the
+    result dict contains it.
+30. With `fail_if(theta[0] > 1)`, no samples have `theta[0] > 1`, and the samples
+    in the remaining region are not affected: compare the mean with a run on a prior
+    truncated to that region.
+31. A failure that is independent of theta (fails every 5th call) gives the same
+    posterior mean and variance within the tolerances in `test_sampler.py`.
+32. Failures are handled with the adaptive error model (state-independent and
+    state-dependent), MALA (no gradient call on a failed link) and `MultipleTry`.
+33. With `max_consecutive_failures=3` and a model that always fails after call *k*,
+    the run switches to saving a checkpoint, and resume works.
+34. Initial point: a failed draw from the prior is redrawn, and a failed initial
+    point given by the user raises `ModelEvaluationError` with a clear message.
+35. The random-number stream does not depend on failures: a run with
+    reject-failures keeps the same RNG state at each iteration as a run where the
+    same proposals are rejected normally.
+
+### H. Interruptions
+
+36. Send `SIGINT`, then `SIGTERM`, to the process from a timer thread
+    (`signal.pthread_kill` / `os.kill` on itself) while a slow fake model is running:
+    * `sample()` returns `status == "interrupted"`
+    * the checkpoint exists and the list consistency checks pass
+    * resume reproduces the uninterrupted reference exactly
+37. A model run killed by the interrupt (the fake model raises after the signal) is
+    **not** recorded in `failed_evaluations` and is not rejected.
+38. `interrupt_mode="finish_iteration"`: the current iteration completes before the
+    run stops (the iteration count is one higher than with immediate mode).
+39. A second signal escapes as `KeyboardInterrupt`.
+40. The signal handlers are restored after `sample()` returns, whether it finished
+    normally, failed or was interrupted.
+41. `handle_signals=False` leaves the handlers alone, and called from a thread that
+    is not the main thread, nothing is installed and nothing crashes.
+42. Ray (skip unless available): `request_stop()` while sampling in parallel returns
+    consistent states from every actor, which can be resumed.
+
 ---
 
 ## 5. Order of implementation (suggested commits)
 
-1. `exceptions.py` + `Posterior` wrapping + tests A.
-2. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, proposal
-   state helpers + tests B.
-3. `checkpoint.py` save/load + pickling hooks + tests C.
-4. `resume()` for sequential MH/DA/MLDA + tests D, E.
-5. Ray: remote failure capture, `MultipleTry` / `DREAM` reconnect + tests F.
-6. `checkpoint_every` (optional), docs, README, example notebook.
+1. `exceptions.py`, `FailedLink`, `Posterior` wrapping (`None` output, NaN), with
+   tests A.
+2. Reject mode in all chain loops, `failed_evaluations`, `max_consecutive_failures`,
+   initial-point redraw, with tests G. This alone already makes the astrophysics
+   runs survive crashed model runs.
+3. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the
+   proposal state helpers, with tests B.
+4. `checkpoint.py` save/load and pickling hooks, with tests C.
+5. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
+   and E.
+6. Signal handling (`_GracefulInterrupt`), with tests H.
+7. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
+   `MultipleTry` / `DREAM`, with tests F and test 42.
+8. Docs: an example model wrapper with a timeout, a SLURM job-script example with
+   `--signal`, the statistical caveat, and an example notebook.
 
 ---
 
-## 6. Open decisions
+## 6. Decisions
 
-1. **Default `on_failure`**: return a partial result with a warning (recommended,
-   it is the "graceful" behaviour), or raise `SamplingInterrupted` after saving?
-2. **NaN likelihood**: keep treating it as a rejection by default (recommended, for
-   backward compatibility and `MultipleTry`), or make it a failure?
-3. **Parallel mode**: let the healthy chains finish (recommended), or stop all
-   actors as soon as one fails?
-4. **Per-chain seeding**: exact replay in parallel needs each actor's RNG to be
-   seeded in a known way. Should a `seed` argument be added to `sample()` (for
-   example a `SeedSequence` spawned per chain)? Without it, exact replay can only be
-   guaranteed for sequential runs. Parallel runs would only resume
-   *from* the exact state.
-5. **Periodic checkpointing** (`checkpoint_every`): include it in this branch? It is
-   the only protection against hard kills (wall time, out of memory).
+Settled from the use case (astrophysics models that sometimes crash or time out,
+with no readable output, on a cluster with wall-time limits):
+
+* **Failed evaluations are rejected by default** (`on_model_failure="reject"`), with
+  `max_consecutive_failures` as the switch to "stop and save" when the failures
+  look systematic.
+* **`None` output and NaN count as failures.** They are also rejected by default,
+  so there is no change for current users, other than that the failures are now
+  recorded.
+* **Timeouts are enforced in the model wrapper**, not inside tinyDA. The docs give
+  an example.
+* **Interruptions (`SIGINT`, `SIGTERM`, optionally `SIGUSR1`) roll back, save and
+  exit at once by default.** `interrupt_mode="finish_iteration"` is available for
+  long grace periods.
+* **Periodic checkpointing (`checkpoint_interval`) is part of this branch.** It is
+  the only protection against `SIGKILL` and node failure.
+* **Parallel mode**: the healthy chains finish when one fails. On an interruption,
+  every actor is asked to stop.
+
+Still open:
+
+1. **Seeding per chain**: exact replay in parallel mode needs a `seed` argument on
+   `sample()` (a `SeedSequence` spawned per chain). Without it, exact replay is only
+   guaranteed in sequential mode. Parallel runs still resume from the exact saved
+   state.
+2. **Default for `max_consecutive_failures`**: 20 is a guess. What failure rate do
+   your models typically show?
+3. **Signals**: should `SIGUSR1` be caught by default, as an early-warning signal
+   meaning "finish the iteration, then save"? It is not caught by default otherwise.
