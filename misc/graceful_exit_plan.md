@@ -344,22 +344,38 @@ Cover:
 * Ctrl-C (`SIGINT`)
 * the scheduler's `SIGTERM`: SLURM sends `SIGTERM` at the wall-time limit, then
   `SIGKILL` after `KillWait`, which is often only 30 s
-* optionally `SIGUSR1` as an early warning, for example
-  `#SBATCH --signal=B:USR1@600`
+* `SIGUSR1` as an early warning, for example `#SBATCH --signal=B:USR1@600`
+  (**caught by default**)
 
 Design:
 
 * `sample()` / `resume()` install handlers only while sampling, only in the main
   thread, and restore the previous handlers afterwards (context manager
   `_GracefulInterrupt`).
-* **Default (immediate)**: the handler raises an internal `_Interrupted` exception
-  straight away. The chain loops catch it like `ModelEvaluationError`, roll back to
+* Each signal has its own behaviour, set with
+  `interrupt_signals={"SIGINT": "immediate", "SIGTERM": "immediate", "SIGUSR1": "finish_iteration"}`
+  (this is the default). A signal that the platform does not have, such as
+  `SIGUSR1` on Windows, is skipped silently.
+* **`"immediate"`** (`SIGINT`, `SIGTERM`): the handler raises an internal
+  `_Interrupted` exception straight away. The chain loops catch it like `ModelEvaluationError`, roll back to
   the last complete iteration (2.2), save, and return a partial result with
   `"status": "interrupted"`. Rolling back immediately is the only option that fits
   a 30 s grace period when one model run takes longer than that.
-* `interrupt_mode="finish_iteration"`: only set a flag, and the loop stops at the next
-  iteration boundary. This is useful with an early-warning signal and a long grace
-  period, because no model run is thrown away.
+* **`"finish_iteration"`** (`SIGUSR1`): the handler only sets a flag. Every chain
+  loop checks it at the iteration boundary, saves and returns
+  `"status": "interrupted"`. No model run is thrown away.
+  * If an `"immediate"` signal comes after `SIGUSR1` (the scheduler's `SIGTERM`
+    because the iteration took too long), it still rolls back immediately.
+  * In sequential mode, chains that have not started are not started. They go into
+    `pending`.
+  * In parallel mode, the driver passes it on to the actors as `request_stop()`.
+* SLURM detail for the docs: `B:` sends the signal only to the batch shell. If
+  Python is started directly in the batch script, start it with `exec python ...`
+  so that it *is* that process. Under `srun`, use `--signal=USR1@600` without `B:`.
+  The early warning does not reach the external model processes, so they finish
+  normally.
+* Catching `SIGUSR1` by default changes what happens when a user sends it: before,
+  the process was killed; now it saves and exits. Mention this in the changelog.
 * **The interrupted model run is not a failure.** The signal usually also reaches
   the external model process (same process group), which then dies and makes the
   wrapper raise or return `None`. If the interrupt flag is set, a
@@ -433,7 +449,66 @@ global RNG**, which is swapped in while that chain runs:
   current version. Results for a given `np.random.seed(x)` will not be identical to
   the old releases, but they are reproducible from now on.
 
+### 2.10 Adaptive proposals are saved in their current state
 
+A graceful exit (model failure, signal, periodic checkpoint) saves every proposal
+in its **adapted** state: the state after the last complete iteration, matching
+the saved samples. Resuming continues the adaptation from that state and never
+starts it again.
+
+State that must be kept, per proposal:
+
+| Proposal | Adaptive state |
+|---|---|
+| `GaussianRandomWalk`, `CrankNicolson` | `scaling`, `t`, `k` (diminishing adaptation), `C` |
+| `AdaptiveMetropolis` | as above, plus `AM_recursor` (running mean and covariance, its `t`) and the current `C` |
+| `OperatorWeightedCrankNicolson` | as above, plus `state_operator`, `noise_operator` |
+| `DREAMZ` | `Z` archive, `M`, `LCR`, `DeltaCR`, `pCR`, `mCR`, `scaling`, `t`, `k` |
+| `DREAM` | as `DREAMZ`, plus the shared archive contents (`ArchiveManager`) and the proposal `id` |
+| `MALA` | `scaling`, `t`, `k`. `posterior` is a reference to re-attach, not state |
+| `KernelMALA` | as `MALA`, plus `Z` archive and the fitted `kernel` |
+| `MultipleTry` | the state of the kernel proposal, recursively. The `RemotePosterior` actors are recreated |
+| `MLDA` (coarsest level) | the coarsest proposal, plus every level's `bias` and `model_diff` |
+| `PoissonPointProposal` | no adaptation, but it holds `prior` and the `moves` bound methods, which must pickle |
+
+Design:
+
+* The proposal is an attribute of its chain object (`Chain.proposal`,
+  `DAChain.proposal`, the coarsest `MLDA.proposal`). It goes into the checkpoint
+  with the chain, in the same `pickle.dump`. There is no separate copy that could
+  get out of sync.
+* **Matching the samples**: on a failure or an `"immediate"` signal, the rollback
+  (2.2) puts the proposal back to its start-of-iteration snapshot. This matters
+  when the interrupted iteration hit an adaptation step (`t % period == 0`, AM
+  covariance update, KernelMALA refit). Without it, the saved proposal would be
+  one adaptation ahead of the saved samples. With `"finish_iteration"` and periodic
+  checkpoints, the proposal is saved at the iteration boundary, so no rollback is
+  needed.
+* **Resume never calls `setup_proposal`**:
+  * the chain objects are loaded, not rebuilt, so their constructors (which call
+    `setup_proposal`) do not run again
+  * `MultipleTry._reconnect` only recreates the actors
+  * `DREAM` re-links the archive without drawing a new initial `Z`
+  * chains that never started (`pending`) are the only ones built fresh, from their
+    saved, not-yet-set-up proposal copies
+* References to drop and re-attach (`Proposal.__getstate__`/`__setstate__`):
+  * `MALA.posterior`, `KernelMALA.posterior` and `PoissonPointProposal.prior`
+    are re-attached from the chain's posterior on resume. This matters when the
+    user supplies new posteriors.
+  * `MALA.compute_gradient` is a bound method chosen from the model. Choose it again
+    when re-attaching, in case the new posterior's model has a `gradient`.
+* Failed evaluations in reject mode count as rejections in the acceptance rate the
+  adaptive scaling uses (`accepted` list). That is consistent with the target
+  pi(theta) x P(success | theta). Note it in the docs: a high failure rate shrinks
+  the step size.
+* For inspection: `load_checkpoint(path)["proposals"]` gives a readable summary per
+  chain (`proposal.get_adaptive_state()`, a dict of the fields in the table). This
+  also makes it possible to warm-start a new run with an adapted proposal:
+  `tinyDA.proposal_from_checkpoint(path, chain=i)`.
+
+---
+
+## 3. Files touched
 
 | File | Change |
 |---|---|
@@ -444,9 +519,9 @@ global RNG**, which is swapped in while that chain runs:
 | `tinyDA/posterior.py` | wrap model and likelihood calls; `None` output and NaN count as failures; `FailedLink` in reject mode |
 | `tinyDA/link.py` | `failed` attribute, `FailedLink` subclass |
 | `tinyDA/chain.py` | `_snapshot` / `_rollback`, try/except in `sample`, `alpha = 0` for failed links, `failed_evaluations`, failure attributes, `__getstate__` |
-| `tinyDA/proposal.py` | `MLDA._snapshot/_rollback` (recursive); failed-link check in `make_mlda_proposal` / `make_base_proposal`; `Proposal._get_state/_set_state`; DREAMZ/KernelMALA archive truncation; `SharedArchiveProposal.__getstate__` |
+| `tinyDA/proposal.py` | `get_adaptive_state()` and `__getstate__`/`__setstate__` per proposal; `MLDA._snapshot/_rollback` (recursive); failed-link check in `make_mlda_proposal` / `make_base_proposal`; `Proposal._get_state/_set_state`; DREAMZ/KernelMALA archive truncation; `SharedArchiveProposal.__getstate__` |
 | `tinyDA/ray.py` | Remote* catch and return state; threaded actors with `request_stop()` / `get_chain()`; parallel failure collection; `MultipleTry.__getstate__` / `_reconnect`; `ArchiveManager.set_archive` |
-| `tinyDA/sampler.py` | new kwargs (`seed`, `on_model_failure`, `max_consecutive_failures`, `checkpoint_path`, `checkpoint_interval`, `handle_signals`, `interrupt_mode`); per-chain failure handling in the six helpers; partial results |
+| `tinyDA/sampler.py` | new kwargs (`seed`, `on_model_failure`, `max_consecutive_failures`, `checkpoint_path`, `checkpoint_interval`, `handle_signals`, `interrupt_signals`); per-chain failure handling in the six helpers; partial results |
 | `tinyDA/__init__.py` | exports |
 | `docs/…`, `README.md` | documentation |
 | `tests/test_checkpoint.py` | **new**: see below |
@@ -534,8 +609,9 @@ For each case, check that:
 ### D. Resuming exactly (the main guarantee)
 
 15. For each of MH / DA / MLDA × the option combinations above × the proposals
-    {GaussianRandomWalk(adaptive), AdaptiveMetropolis, CrankNicolson, MALA,
-    DREAMZ}:
+    {GaussianRandomWalk(adaptive), CrankNicolson(adaptive), AdaptiveMetropolis,
+    OperatorWeightedCrankNicolson(adaptive), MALA(adaptive), KernelMALA,
+    DREAMZ(adaptive), PoissonPointProposal (MH only)}:
     * seed the RNG and run an uninterrupted reference for N iterations
     * reseed, run with `FailingModel` failing at call *k*, and get the checkpoint
     * `resume` with the failure removed
@@ -614,8 +690,15 @@ For each case, check that:
     * resume reproduces the uninterrupted reference exactly
 37. A model run killed by the interrupt (the fake model raises after the signal) is
     **not** recorded in `failed_evaluations` and is not rejected.
-38. `interrupt_mode="finish_iteration"`: the current iteration completes before the
-    run stops (the iteration count is one higher than with immediate mode).
+38. `SIGUSR1` (default `"finish_iteration"`):
+    * the current iteration completes before the run stops (the iteration count is
+      one higher than with `SIGTERM` at the same moment)
+    * the model run in progress is kept
+    * in sequential mode, chains that had not started are left in `pending`
+    * `SIGTERM` after `SIGUSR1` during the same iteration still rolls back
+      immediately
+    * a custom `interrupt_signals` overrides the default
+    * skip the test where `signal.SIGUSR1` is missing
 39. A second signal escapes as `KeyboardInterrupt`.
 40. The signal handlers are restored after `sample()` returns, whether it finished
     normally, failed or was interrupted.
@@ -639,6 +722,29 @@ For each case, check that:
 48. The checkpoint stores each chain's `_rng_state` and `seed_entropy`. Test 15
     passes in both modes.
 
+### J. Adaptive proposal state
+
+49. For every adaptive proposal in the table in 2.10, with the failure (or the
+    `SIGTERM`) at an iteration **where an adaptation step happens**
+    (`t % period == 0`; AM covariance update; KernelMALA refit after `t0`):
+    * the saved proposal state equals the state after the last complete iteration,
+      compared field by field (`scaling`, `t`, `k`, `C`, `AM_recursor` moments, `Z`,
+      `LCR`, `DeltaCR`, `pCR`, operators, kernel)
+    * it is not the start-up state and not the half-adapted state
+50. The same at an iteration with no adaptation step, and with `SIGUSR1`. There the
+    saved state equals the state after the finished iteration.
+51. Resume does not call `setup_proposal` (spy with `monkeypatch`), and the adaptation
+    continues: `t` keeps counting from the saved value, and `k` is not reset.
+52. `MultipleTry(adaptive kernel)`: the kernel state is kept and the
+    `RemotePosterior`s are recreated (ray).
+53. `DREAM`: the shared archive after resume equals the archive at the exit, with no
+    new initial draw (ray).
+54. `MALA` resumed with new `posteriors=`: the gradient and posterior references
+    point to the new posterior.
+55. `get_adaptive_state()` returns the expected keys per proposal.
+    `proposal_from_checkpoint` gives a proposal that can start a fresh chain with
+    the adapted `scaling`/`C`.
+
 ---
 
 ## 5. Order of implementation (suggested commits)
@@ -651,7 +757,8 @@ For each case, check that:
 3. Seeding per chain (`rng.py`, `seed`), with tests I. This comes first so that
    the rollback and the checkpoints can be built on each chain's own random state.
 4. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the
-   proposal state helpers, with tests B.
+   proposal state helpers (`get_adaptive_state`, pickling hooks), with tests B
+   and J.
 5. `checkpoint.py` save/load and pickling hooks, with tests C.
 6. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
    and E.
@@ -676,16 +783,15 @@ with no readable output, on a cluster with wall-time limits):
   recorded.
 * **Timeouts are enforced in the model wrapper**, not inside tinyDA. The docs give
   an example.
-* **Interruptions (`SIGINT`, `SIGTERM`, optionally `SIGUSR1`) roll back, save and
-  exit at once by default.** `interrupt_mode="finish_iteration"` is available for
-  long grace periods.
+* **`SIGINT` and `SIGTERM` roll back, save and exit at once. `SIGUSR1` is caught
+  by default as the early warning: finish the iteration, save, exit.** All of
+  this can be configured with `interrupt_signals`.
+* **Adaptive proposals are saved in their current state** and continue from it
+  when resumed. They are never reset (2.10).
 * **Periodic checkpointing (`checkpoint_interval`) is part of this branch, but off
   by default.** It is the only protection against `SIGKILL` and node failure.
 * **Parallel mode**: the healthy chains finish when one fails. On an interruption,
   every actor is asked to stop.
 * **Seeding per chain**: a `seed` argument with `SeedSequence.spawn` (2.9).
 
-Still open:
-
-1. **Signals**: should `SIGUSR1` be caught by default, as an early-warning signal
-   meaning "finish the iteration, then save"? It is not caught by default otherwise.
+No open decisions remain. Implementation can start with step 1.
