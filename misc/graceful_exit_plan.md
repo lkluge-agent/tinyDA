@@ -172,7 +172,7 @@ checkpoint = {
     "chains": [chain_obj_or_None, ...],          # None = not started yet
     "pending": [{"initial_parameters": ..., "proposal": ...}, ...],
     "failed_chain": i, "error": repr, "traceback": str,
-    "rng_state": np.random.get_state(),          # global RNG (sequential)
+    "seed_entropy": ...,                         # root SeedSequence entropy (2.9)
     "dream_archive": array or None,              # contents of ArchiveManager
 }
 ```
@@ -189,8 +189,8 @@ checkpoint = {
 * Ray handles: `MultipleTry.__getstate__` drops `posteriors` (`RemotePosterior`
   actors). `SharedArchiveProposal.__getstate__` drops `archive_reference`, and the
   archive contents are saved separately in `dream_archive`.
-* Each chain object stores its own RNG state (`_rng_state`). This is required for
-  Ray actors, which each have their own process-global NumPy RNG.
+* Each chain object stores its own RNG state (`_rng_state`, see 2.9). There is no
+  global RNG state in the checkpoint any more.
 
 Public helpers:
 
@@ -209,16 +209,24 @@ failure or interruption happens:
   * `"reject"` (default): treat the failed evaluation as a rejected proposal (see 2.7)
   * `"checkpoint"`: stop, save, warn and return the partial result
   * `"raise"`: stop, save, then raise `SamplingInterrupted`
-* `max_consecutive_failures=20` (only with `"reject"`): after this many failures in a
-  row, assume the model or the cluster is broken rather than the parameters, and
-  switch to `"checkpoint"` behaviour
+* `max_consecutive_failures=3` (only with `"reject"`): after this many failed
+  evaluations in a row, assume the model or the cluster is broken rather than the
+  parameters, and switch to `"checkpoint"` behaviour.
+  * Only failed evaluations count. Ordinary Metropolis rejections are not
+    failures.
+  * Any successful evaluation, accepted or rejected, resets the counter.
+  * The counter is per chain and covers all of its levels (coarse and fine model
+    runs both count).
+  * It is saved in the checkpoint, and resets to 0 on resume.
+  * `None` disables the switch.
 * `checkpoint_path="tinyDA_checkpoint.pkl"`: where checkpoints are written
-* `checkpoint_interval=None`: save automatically every so many seconds (for example
-  `1800`). A time interval fits better than an iteration count when one evaluation
+* `checkpoint_interval=None` (**off by default**): save automatically every so many
+  seconds, for example `1800`. A time interval fits better than an iteration count when one evaluation
   can take minutes. This is the only protection against a hard kill (`SIGKILL`
   after the wall-time grace period, out of memory, node failure), which Python
   never gets to see.
 * `handle_signals=True`: catch interruptions and exit gracefully (see 2.8)
+* `seed=None`: seed each chain separately (see 2.9)
 
 Refactor the six `_sample_*` helpers:
 
@@ -263,8 +271,7 @@ Refactor the six `_sample_*` helpers:
      **not** call `kernel.setup_proposal`, which would reset the adaptation.
    * DREAM: create a new `ArchiveManager`, refill it from `dream_archive`, then
      `link_archive` on every chain's proposal.
-4. Restore the RNG: the global state for sequential mode, and per chain
-   `_rng_state` in `sample()` for actors. Add an option `restore_rng=True`. Pass
+4. Restore each chain's `_rng_state` (2.9). Add an option `restore_rng=True`. Pass
    `False` to draw a different proposal when the failure is deterministic at that
    parameter.
 5. Clear `failed` and `failure` on each chain. Build the `pending` chains. Run
@@ -377,13 +384,61 @@ Design:
     actor keeps sampling. This is safe because the snapshot is taken at an
     iteration boundary under a lock.
 
----
+### 2.9 Seeding per chain
 
-## 3. Files touched
+Every random draw in tinyDA goes through the legacy global `np.random`:
+
+* proposals
+* the Metropolis uniform draws
+* random subchain lengths
+* `prior.rvs()` for the initial points
+* DREAMZ's initial archive
+
+Moving all of that to `np.random.Generator` objects would touch every proposal and
+change every random stream. Instead, each chain gets its **own state for the
+global RNG**, which is swapped in while that chain runs:
+
+* `sample(..., seed=None)`:
+  `root = np.random.SeedSequence(seed)`, then `children = root.spawn(n_chains)`.
+  Chain *i* starts from
+  `np.random.RandomState(MT19937(children[i])).get_state()`.
+* With `seed=None`, the root entropy is drawn **from the global `np.random`**. A
+  user who calls `np.random.seed(x)` before `sample()` therefore still gets a
+  reproducible run, as now. `root.entropy` is stored in the result dict
+  (`"seed"`) and in the checkpoint, so any run can be reproduced afterwards.
+* A context manager `_chain_rng(chain)` saves the global state, sets
+  `chain._rng_state`, and on exit writes the chain's state back and restores the
+  global one. It is used:
+  * **sequentially**, around building chain *i* and around its `sample()`. Chains
+    no longer use one shared stream one after another; each has its own stream.
+  * **in parallel**, once at actor construction. Each actor has its own process, so
+    the state stays in place, and `get_chain()` / failure capture records
+    `_rng_state`.
+* The initial points are drawn inside each chain's context, not up front in
+  `sample()`. The draws in a chain's constructor (prior draw, DREAMZ archive,
+  `setup_proposal`) therefore belong to that chain's stream.
+* Result: **the same seed gives identical chains in sequential and parallel mode,
+  for any `n_chains` split**. A resumed run reproduces an uninterrupted run in
+  both modes.
+* The rollback in 2.2 restores `np.random.get_state()` at the start of the
+  iteration, which is the chain's own stream while the chain is running. A
+  separate global copy is no longer needed.
+* Not covered:
+  * priors created with their own `random_state` (they keep using it, which is the
+    user's choice)
+  * randomness inside the user's model
+  * `MultipleTry`'s `RemotePosterior` actors only evaluate the model, so they do
+    not affect the stream
+* Note for users: setting `seed` changes the random streams compared with the
+  current version. Results for a given `np.random.seed(x)` will not be identical to
+  the old releases, but they are reproducible from now on.
+
+
 
 | File | Change |
 |---|---|
 | `tinyDA/exceptions.py` | **new**: `ModelEvaluationError`, `SamplingInterrupted`, internal `_Interrupted` |
+| `tinyDA/rng.py` | **new**: seed spawning, `_chain_rng` context manager |
 | `tinyDA/interrupt.py` | **new**: `_GracefulInterrupt` signal-handling context manager, periodic checkpoint timer |
 | `tinyDA/checkpoint.py` | **new**: save, load, `resume`, `checkpoint_to_result`, pickling helpers |
 | `tinyDA/posterior.py` | wrap model and likelihood calls; `None` output and NaN count as failures; `FailedLink` in reject mode |
@@ -391,7 +446,7 @@ Design:
 | `tinyDA/chain.py` | `_snapshot` / `_rollback`, try/except in `sample`, `alpha = 0` for failed links, `failed_evaluations`, failure attributes, `__getstate__` |
 | `tinyDA/proposal.py` | `MLDA._snapshot/_rollback` (recursive); failed-link check in `make_mlda_proposal` / `make_base_proposal`; `Proposal._get_state/_set_state`; DREAMZ/KernelMALA archive truncation; `SharedArchiveProposal.__getstate__` |
 | `tinyDA/ray.py` | Remote* catch and return state; threaded actors with `request_stop()` / `get_chain()`; parallel failure collection; `MultipleTry.__getstate__` / `_reconnect`; `ArchiveManager.set_archive` |
-| `tinyDA/sampler.py` | new kwargs (`on_model_failure`, `max_consecutive_failures`, `checkpoint_path`, `checkpoint_interval`, `handle_signals`, `interrupt_mode`); per-chain failure handling in the six helpers; partial results |
+| `tinyDA/sampler.py` | new kwargs (`seed`, `on_model_failure`, `max_consecutive_failures`, `checkpoint_path`, `checkpoint_interval`, `handle_signals`, `interrupt_mode`); per-chain failure handling in the six helpers; partial results |
 | `tinyDA/__init__.py` | exports |
 | `docs/…`, `README.md` | documentation |
 | `tests/test_checkpoint.py` | **new**: see below |
@@ -513,9 +568,8 @@ For each case, check that:
 
 24. MH / DA / MLDA with `n_chains=2`, one chain failing: the other chain finishes,
     the checkpoint holds both, and resume (parallel and `force_sequential`)
-    finishes. Each actor's RNG state is restored, so the result is the same as an
-    uninterrupted parallel run with seeded actors. This needs seeding per chain, see
-    open question 4.
+    finishes. With a fixed `seed`, the result is identical to an uninterrupted
+    parallel run, and to an uninterrupted sequential run.
 25. A failure in an actor constructor is treated as a chain that has not started.
 26. `MultipleTry` coarse proposal: a failure inside a `RemotePosterior` is caught.
     After resume, the `RemotePosterior`s are recreated and the kernel adaptation
@@ -537,8 +591,14 @@ For each case, check that:
     posterior mean and variance within the tolerances in `test_sampler.py`.
 32. Failures are handled with the adaptive error model (state-independent and
     state-dependent), MALA (no gradient call on a failed link) and `MultipleTry`.
-33. With `max_consecutive_failures=3` and a model that always fails after call *k*,
-    the run switches to saving a checkpoint, and resume works.
+33. With the default `max_consecutive_failures=3`:
+    * 2 failures in a row followed by a success (even a rejected one) keep the chain
+      running
+    * 3 failures in a row stop the chain and save a checkpoint
+    * ordinary rejections never count
+    * failures on the coarse and fine levels add to the same counter
+    * resume works and starts with the counter at 0
+    * `None` disables the switch
 34. Initial point: a failed draw from the prior is redrawn, and a failed initial
     point given by the user raises `ModelEvaluationError` with a clear message.
 35. The random-number stream does not depend on failures: a run with
@@ -564,6 +624,21 @@ For each case, check that:
 42. Ray (skip unless available): `request_stop()` while sampling in parallel returns
     consistent states from every actor, which can be resumed.
 
+### I. Seeding
+
+43. The same `seed` gives identical results twice. Different seeds give different
+    results.
+44. With a fixed `seed`, sequential and parallel runs give identical chains (MH / DA
+    / MLDA, `n_chains=3`).
+45. Chain *i* does not depend on `n_chains`: chain 0 is the same with `n_chains=1`
+    and with `n_chains=3`.
+46. With `seed=None`, calling `np.random.seed(x)` before `sample()` makes the run
+    reproducible, and `result["seed"]` reproduces it when passed as `seed`.
+47. The global `np.random` state after `sample()` does not depend on how many
+    iterations the chains ran. Only the root-entropy draw uses it.
+48. The checkpoint stores each chain's `_rng_state` and `seed_entropy`. Test 15
+    passes in both modes.
+
 ---
 
 ## 5. Order of implementation (suggested commits)
@@ -579,9 +654,11 @@ For each case, check that:
 5. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
    and E.
 6. Signal handling (`_GracefulInterrupt`), with tests H.
-7. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
+7. Seeding per chain (`rng.py`, `seed`), with tests I. This must land before
+   step 5's tests for exact resume in parallel mode.
+8. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
    `MultipleTry` / `DREAM`, with tests F and test 42.
-8. Docs: an example model wrapper with a timeout, a SLURM job-script example with
+9. Docs: an example model wrapper with a timeout, a SLURM job-script example with
    `--signal`, the statistical caveat, and an example notebook.
 
 ---
@@ -591,9 +668,9 @@ For each case, check that:
 Settled from the use case (astrophysics models that sometimes crash or time out,
 with no readable output, on a cluster with wall-time limits):
 
-* **Failed evaluations are rejected by default** (`on_model_failure="reject"`), with
-  `max_consecutive_failures` as the switch to "stop and save" when the failures
-  look systematic.
+* **Failed evaluations are rejected by default** (`on_model_failure="reject"`).
+  `max_consecutive_failures=3` is the switch to "stop and save"; only failed
+  evaluations count towards it, not ordinary rejections.
 * **`None` output and NaN count as failures.** They are also rejected by default,
   so there is no change for current users, other than that the failures are now
   recorded.
@@ -602,18 +679,13 @@ with no readable output, on a cluster with wall-time limits):
 * **Interruptions (`SIGINT`, `SIGTERM`, optionally `SIGUSR1`) roll back, save and
   exit at once by default.** `interrupt_mode="finish_iteration"` is available for
   long grace periods.
-* **Periodic checkpointing (`checkpoint_interval`) is part of this branch.** It is
-  the only protection against `SIGKILL` and node failure.
+* **Periodic checkpointing (`checkpoint_interval`) is part of this branch, but off
+  by default.** It is the only protection against `SIGKILL` and node failure.
 * **Parallel mode**: the healthy chains finish when one fails. On an interruption,
   every actor is asked to stop.
+* **Seeding per chain**: a `seed` argument with `SeedSequence.spawn` (2.9).
 
 Still open:
 
-1. **Seeding per chain**: exact replay in parallel mode needs a `seed` argument on
-   `sample()` (a `SeedSequence` spawned per chain). Without it, exact replay is only
-   guaranteed in sequential mode. Parallel runs still resume from the exact saved
-   state.
-2. **Default for `max_consecutive_failures`**: 20 is a guess. What failure rate do
-   your models typically show?
-3. **Signals**: should `SIGUSR1` be caught by default, as an early-warning signal
+1. **Signals**: should `SIGUSR1` be caught by default, as an early-warning signal
    meaning "finish the iteration, then save"? It is not caught by default otherwise.
