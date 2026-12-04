@@ -11,12 +11,17 @@ from .chain import *
 from .proposal import *
 from .distributions import *
 from .exceptions import ModelEvaluationError, SamplingInterrupted
+import pickle
+
 from .checkpoint import (
     save_checkpoint,
     load_checkpoint,
     checkpoint_to_result,
     get_posteriors,
     iterations_completed,
+    likelihood_states,
+    set_likelihood_states,
+    set_chain_biases,
 )
 from .rng import spawn_chain_states
 from .interrupt import (
@@ -151,7 +156,7 @@ def sample(
         so far, and has the tinyDA.ModelEvaluationError as its cause.
         A failing chain is rolled back to its last complete iteration, so
         the checkpoint never holds an unfinished iteration. In parallel
-        mode, failures are not saved yet; sampling stops with the error.
+        mode, the other chains finish first, then all are saved.
     max_consecutive_failures : int or None, optional
         With on_model_failure='reject', how many model evaluations of a
         chain may fail in a row, on any level, before sampling stops and
@@ -189,7 +194,8 @@ def sample(
         (e.g. SIGKILL at the end of a job's wall time, or a node failure).
         Saving takes time, so choose an interval that is long compared to
         an iteration, e.g. 1800 for a model that runs for minutes. Default
-        is None (off). Only for sequential sampling for now.
+        is None (off). In parallel mode, each chain keeps a copy of its
+        state every checkpoint_interval seconds, and the run saves those.
     handle_signals : bool, optional
         Whether to catch the signals in interrupt_signals while sampling,
         to stop gracefully: the state of the sampler is saved to
@@ -198,8 +204,11 @@ def sample(
         continued with tinyDA.resume(). Pressing Ctrl-C (or sending the
         signal) a second time stops the process at once. The previous
         handlers are restored afterwards. Signals are only caught in the
-        main thread, and only for sequential sampling for now. Default is
-        True.
+        main thread. In parallel mode, every chain is asked to stop; chains
+        that do not stop within 10 seconds are saved as they were before
+        (from the latest periodic checkpoint, if any), so periodic
+        checkpoints are recommended for parallel runs on a cluster.
+        Default is True.
     interrupt_signals : dict or None, optional
         The signals to catch, by name, and what to do: 'immediate' stops at
         once, and rolls the iteration in progress back (a model run in
@@ -317,6 +326,7 @@ def sample(
         )
 
     # if proposal is using a shared archive, initialize the shared archive and pass the reference to the proposal
+    archive_manager = None
     if isinstance(proposal, SharedArchiveProposal):
         archive_manager = ArchiveManager.remote(chain_count=n_chains)
         proposal.link_archive(archive_manager)
@@ -379,128 +389,44 @@ def sample(
             subchain_lengths = [subchain_length] * (len(posteriors) - 1)
 
     sampler = {1: "MH", 2: "DA"}.get(n_levels, "MLDA")
-    sequential = not ray_is_available or n_chains == 1 or force_sequential
 
-    # sequential sampling, which can stop and save, see _SequentialRun.
-    if sequential:
-        settings = {
-            "sampler": sampler,
-            "levels": n_levels,
-            "iterations": iterations,
-            "n_chains": n_chains,
-            "randomize_subchain_length": randomize_subchain_length,
-            "adaptive_error_model": adaptive_error_model,
-            "store_coarse_chain": store_coarse_chain,
-            "on_model_failure": on_model_failure,
-            "max_consecutive_failures": max_consecutive_failures,
-            "max_initial_draws": max_initial_draws,
-            "checkpoint_path": checkpoint_path,
-            "checkpoint_interval": checkpoint_interval,
-            "force_sequential": force_sequential,
-            "force_progress_bar": force_progress_bar,
-            "handle_signals": handle_signals,
-            "interrupt_signals": interrupt_signals,
+    # the settings of the run, which are saved in checkpoints.
+    settings = {
+        "sampler": sampler,
+        "levels": n_levels,
+        "iterations": iterations,
+        "n_chains": n_chains,
+        "randomize_subchain_length": randomize_subchain_length,
+        "adaptive_error_model": adaptive_error_model,
+        "store_coarse_chain": store_coarse_chain,
+        "on_model_failure": on_model_failure,
+        "max_consecutive_failures": max_consecutive_failures,
+        "max_initial_draws": max_initial_draws,
+        "checkpoint_path": checkpoint_path,
+        "checkpoint_interval": checkpoint_interval,
+        "force_sequential": force_sequential,
+        "force_progress_bar": force_progress_bar,
+        "handle_signals": handle_signals,
+        "interrupt_signals": interrupt_signals,
+    }
+    if sampler == "DA":
+        settings["subchain_length"] = subchain_length
+    elif sampler == "MLDA":
+        settings["subchain_lengths"] = subchain_lengths
+
+    # the chains are built when it is their turn, from these.
+    pending = [
+        {
+            "chain": i,
+            "initial_parameters": initial_parameters[i],
+            "proposal": proposal[i],
+            "rng_state": rng_states[i],
         }
-        if sampler == "DA":
-            settings["subchain_length"] = subchain_length
-        elif sampler == "MLDA":
-            settings["subchain_lengths"] = subchain_lengths
+        for i in range(n_chains)
+    ]
 
-        # the chains are built when it is their turn, from these.
-        pending = [
-            {
-                "chain": i,
-                "initial_parameters": initial_parameters[i],
-                "proposal": proposal[i],
-                "rng_state": rng_states[i],
-            }
-            for i in range(n_chains)
-        ]
-
-        run = _SequentialRun(
-            posteriors, settings, [None] * n_chains, pending, seed
-        )
-        return run.run()
-
-    if checkpoint_interval is not None:
-        warnings.warn(
-            " checkpoint_interval is not supported in parallel mode yet, and is ignored."
-        )
-
-    # parallel sampling.
-    if sampler == "MH":
-        samples = _sample_parallel(
-            posteriors,
-            proposal,
-            iterations,
-            n_chains,
-            initial_parameters,
-            force_progress_bar,
-            failure_options,
-            rng_states,
-        )
-    elif sampler == "DA":
-        samples = _sample_parallel_da(
-            posteriors,
-            proposal,
-            iterations,
-            n_chains,
-            initial_parameters,
-            subchain_length,
-            randomize_subchain_length,
-            adaptive_error_model,
-            store_coarse_chain,
-            force_progress_bar,
-            failure_options,
-            rng_states,
-        )
-    else:
-        samples = _sample_parallel_mlda(
-            posteriors,
-            proposal,
-            iterations,
-            n_chains,
-            initial_parameters,
-            subchain_lengths,
-            randomize_subchain_length,
-            adaptive_error_model,
-            store_coarse_chain,
-            force_progress_bar,
-            failure_options,
-            rng_states,
-        )
-
-    samples["seed"] = seed
-
-    return samples
-
-
-def _sample_parallel(
-    posteriors,
-    proposal,
-    iterations,
-    n_chains,
-    initial_parameters,
-    force_progress_bar,
-    failure_options,
-    rng_states,
-):
-    """Helper function for tinyDA.sample()"""
-
-    print("Sampling {} chains in parallel".format(n_chains))
-
-    # create a parallel sampling instance and sample.
-    parallel_chain = ParallelChain(
-        posteriors[0],
-        proposal,
-        n_chains,
-        initial_parameters,
-        **failure_options,
-        rng_states=rng_states,
-    )
-    parallel_chain.sample(iterations, force_progress_bar)
-
-    return _get_result_mh(parallel_chain.chains, iterations)
+    run = _make_run(posteriors, settings, [None] * n_chains, pending, seed, archive_manager)
+    return run.run()
 
 
 def _get_result_mh(chains, iterations):
@@ -517,46 +443,6 @@ def _get_failed_evaluations(chains):
             i: chain.failed_evaluations for i, chain in enumerate(chains)
         }
     }
-
-
-def _sample_parallel_da(
-    posteriors,
-    proposal,
-    iterations,
-    n_chains,
-    initial_parameters,
-    subchain_length,
-    randomize_subchain_length,
-    adaptive_error_model,
-    store_coarse_chain,
-    force_progress_bar,
-    failure_options,
-    rng_states,
-):
-    """Helper function for tinyDA.sample()"""
-
-    print("Sampling {} chains in parallel".format(n_chains))
-
-    # create a parallel sampling instance and sample.
-    parallel_chain = ParallelDAChain(
-        posteriors[0],
-        posteriors[1],
-        proposal,
-        subchain_length,
-        randomize_subchain_length,
-        n_chains,
-        initial_parameters,
-        adaptive_error_model,
-        store_coarse_chain,
-        **failure_options,
-        rng_states=rng_states,
-    )
-    parallel_chain.sample(iterations, force_progress_bar)
-    chains = parallel_chain.chains
-
-    result = _get_result_da(chains, iterations, subchain_length, store_coarse_chain)
-
-    return result
 
 
 def _get_result_da(
@@ -604,49 +490,6 @@ def _get_result_da(
         **chains_promoted_coarse,
         **_get_failed_evaluations(chains),
     }
-
-
-def _sample_parallel_mlda(
-    posteriors,
-    proposal,
-    iterations,
-    n_chains,
-    initial_parameters,
-    subchain_lengths,
-    randomize_subchain_length,
-    adaptive_error_model,
-    store_coarse_chain,
-    force_progress_bar,
-    failure_options,
-    rng_states,
-):
-    """Helper function for tinyDA.sample()"""
-
-    levels = len(posteriors)
-
-    print("Sampling {} chains in parallel".format(n_chains))
-
-    # create a parallel sampling instance and sample.
-    parallel_chain = ParallelMLDAChain(
-        posteriors,
-        proposal,
-        subchain_lengths,
-        randomize_subchain_length,
-        n_chains,
-        initial_parameters,
-        adaptive_error_model,
-        store_coarse_chain,
-        **failure_options,
-        rng_states=rng_states,
-    )
-    parallel_chain.sample(iterations, force_progress_bar)
-    chains = parallel_chain.chains
-
-    result = _get_result_mlda(
-        chains, levels, iterations, subchain_lengths, randomize_subchain_length, store_coarse_chain
-    )
-
-    return result
 
 
 def _get_result_mlda(
@@ -804,8 +647,25 @@ class _SequentialRun:
         The seed of the run.
     """
 
-    def __init__(self, posteriors, settings, chains, pending, seed):
+    def __init__(
+        self,
+        posteriors,
+        settings,
+        chains,
+        pending,
+        seed,
+        archive_manager=None,
+        fresh_likelihoods=None,
+        chain_biases=None,
+    ):
         self.posteriors = posteriors
+        self.archive_manager = archive_manager
+        # the likelihoods (adaptive error models) as they were before any
+        # chain was built, and the bias of each chain that continues.
+        if fresh_likelihoods is None:
+            fresh_likelihoods = likelihood_states(posteriors)
+        self.fresh_likelihoods = fresh_likelihoods
+        self.chain_biases = dict(chain_biases or {})
         self.settings = settings
         self.chains = chains
         self.pending = pending
@@ -836,10 +696,36 @@ class _SequentialRun:
             error=error,
             seed=self.seed,
             posteriors=self.posteriors,
+            dream_archive=self._dream_archive(),
+            fresh_likelihoods=self.fresh_likelihoods,
         )
         self.saved = True
         self._last_save = time.monotonic()
         return path
+
+    # sequential runs stop at once, from the signal handler (see
+    # tinyDA.interrupt).
+    raise_immediately = True
+
+    def _prepare(self, i, chain):
+        """Prepares the shared likelihoods for chain i: a new chain starts
+        from the likelihoods as they were before any chain was built, and a
+        chain that continues from a checkpoint gets its own bias back.
+        Without this, a chain would depend on the chains before it, which
+        share the posteriors in sequential runs."""
+
+        if chain is None:
+            set_likelihood_states(self.posteriors, self.fresh_likelihoods)
+        elif i in self.chain_biases:
+            set_chain_biases(chain, self.chain_biases.pop(i))
+
+    def _dream_archive(self):
+        # the shared archive of the DREAM proposal, which is a Ray actor.
+        if self.archive_manager is None:
+            return None
+        import ray
+
+        return ray.get(self.archive_manager.get_state.remote())
 
     def _save_periodically(self, chain):
         if time.monotonic() - self._last_save >= self.checkpoint_interval:
@@ -853,6 +739,7 @@ class _SequentialRun:
         with GracefulInterrupt(
             self.settings.get("interrupt_signals"),
             self.settings.get("handle_signals", True),
+            raise_immediately=self.raise_immediately,
         ) as interrupt:
             self.interrupt = interrupt
             self.current = None
@@ -881,6 +768,8 @@ class _SequentialRun:
             self.current = i
 
             print("Sampling chain {}/{}".format(i + 1, n_chains))
+
+            self._prepare(i, chain)
 
             if chain is None:
                 entry = next(entry for entry in self.pending if entry["chain"] == i)
@@ -985,6 +874,240 @@ class _SequentialRun:
         return result
 
 
+# how long a parallel run waits for its chains to stop at once after a
+# signal, before it saves the latest states it has. A job scheduler
+# usually kills the job some 30 seconds after SIGTERM.
+PARALLEL_STOP_TIMEOUT = 10.0
+
+# how often a parallel run checks for signals and periodic checkpoints.
+PARALLEL_POLL_INTERVAL = 0.05
+
+
+def _uses_multiple_try(chain_or_proposal):
+    proposal = getattr(chain_or_proposal, "proposal", chain_or_proposal)
+    while hasattr(proposal, "is_local"):  # MLDA levels
+        proposal = proposal.proposal
+    return ray_is_available and isinstance(proposal, MultipleTry)
+
+
+def _make_run(posteriors, settings, chains, pending, seed, archive_manager=None, **kwargs):
+    """Returns a sequential or a parallel run."""
+
+    n_running = sum(
+        1
+        for chain in chains
+        if chain is None or iterations_completed(chain) < settings["iterations"]
+    )
+    proposals = [chain for chain in chains if chain is not None] + [
+        entry["proposal"] for entry in pending
+    ]
+    sequential = (
+        not ray_is_available
+        or len(chains) == 1
+        or n_running <= 1 and not pending
+        or settings.get("force_sequential")
+        # the remote posteriors of MultipleTry would compete with the
+        # parallel chains.
+        or any(_uses_multiple_try(item) for item in proposals)
+    )
+    run_class = _SequentialRun if sequential else _ParallelRun
+    return run_class(posteriors, settings, chains, pending, seed, archive_manager, **kwargs)
+
+
+class _ParallelRun(_SequentialRun):
+    """Samples the chains of a run in parallel, each in a Ray actor (see
+    tinyDA.ray._ChainActor). If a chain fails, the others finish, then all
+    are saved. On a signal, every actor is asked to stop (at once or after
+    its iteration, see tinyDA.interrupt), and the states are saved. With
+    checkpoint_interval, the actors keep their chain as it was after an
+    iteration, and the run saves those periodically. The states of actors
+    that do not answer after a signal are taken from their latest periodic
+    copy, or else from before the run.
+    """
+
+    # the driver waits in ray.wait(), which cannot take an exception from
+    # the signal handler, so it checks for signals regularly instead.
+    raise_immediately = False
+
+    def run(self):
+        import ray
+
+        # Ray may install signal handlers of its own when it starts, so it is
+        # started before the handlers of the run.
+        if not ray.is_initialized():
+            ray.init()
+        self.actors = {}
+        self.refs = {}
+        try:
+            return super().run()
+        finally:
+            for actor in self.actors.values():
+                ray.kill(actor)
+
+    def _run(self):
+        import ray
+        from .ray import _ChainActor
+
+        iterations = self.settings["iterations"]
+        interval = self.checkpoint_interval
+        progressbar = bool(self.settings.get("force_progress_bar"))
+
+        for i, chain in enumerate(self.chains):
+            if chain is not None and iterations_completed(chain) >= iterations:
+                continue
+            entry = None
+            if chain is None:
+                entry = next(entry for entry in self.pending if entry["chain"] == i)
+            # the arguments are serialised now, with the likelihoods prepared.
+            self._prepare(i, chain)
+            actor = _ChainActor.remote(self.posteriors, self.settings, chain, entry)
+            self.actors[i] = actor
+            self.refs[actor.run.remote(iterations, interval, progressbar)] = i
+
+        print("Sampling {} chains in parallel".format(len(self.refs)))
+
+        failures, errors = {}, {}
+        while self.refs:
+            ready, _ = ray.wait(
+                list(self.refs), num_returns=len(self.refs), timeout=PARALLEL_POLL_INTERVAL
+            )
+            for ref in ready:
+                i = self.refs.pop(ref)
+                try:
+                    output = ray.get(ref)
+                except Exception as error:
+                    # not a failed model evaluation (those are returned), but
+                    # e.g. an actor that died: its chain keeps its state from
+                    # before, or its latest periodic copy.
+                    errors[i] = error
+                    self._take_latest(i)
+                    continue
+                self._collect(i, output, failures)
+
+            # a signal that asks to stop after the iteration.
+            self.interrupt.check()
+
+            if interval is not None and time.monotonic() - self._last_save >= interval:
+                self._collect_latest()
+                self.save()
+
+        if errors:
+            first = min(errors)
+            path = self.save(first, errors[first])
+            if path is not None:
+                warnings.warn(
+                    "Chain {} stopped with an error; the state of the sampler was "
+                    "saved to {}.".format(first, path)
+                )
+            raise errors[first]
+
+        if failures:
+            first = min(failures)
+            return self.stop(first, failures[first])
+
+        if interval is not None:
+            self.save()
+
+        result = _complete_result(self.settings["sampler"], self.settings, self.chains)
+        result["seed"] = self.seed
+        return result
+
+    def _collect(self, i, output, failures):
+        """Takes the chain that an actor returned."""
+
+        if output["chain"] is not None:
+            self.chains[i] = pickle.loads(output["chain"])
+            self.pending = [entry for entry in self.pending if entry["chain"] != i]
+        if output["status"] == "failed":
+            error = output["error"]
+            error._tinyDA_traceback = output.get("traceback", "")
+            failures[i] = error
+
+    def _take_latest(self, i):
+        """Takes the latest periodic copy of chain i, if there is one."""
+
+        import ray
+
+        try:
+            pickled = ray.get(self.actors[i].get_latest.remote(), timeout=1.0)
+        except Exception:
+            pickled = None
+        if pickled is not None:
+            self.chains[i] = pickle.loads(pickled)
+            self.pending = [entry for entry in self.pending if entry["chain"] != i]
+
+    def _collect_latest(self):
+        """Takes the latest periodic copies of the chains that are running."""
+
+        import ray
+
+        running = [i for i in self.refs.values()]
+        requests = [self.actors[i].get_latest.remote() for i in running]
+        for i, request in zip(running, requests):
+            try:
+                pickled = ray.get(request)
+            except Exception:
+                # e.g. an actor that died: ray.wait() reports it, and its
+                # chain keeps the copy taken before.
+                continue
+            if pickled is not None:
+                self.chains[i] = pickle.loads(pickled)
+                self.pending = [entry for entry in self.pending if entry["chain"] != i]
+
+    def interrupted(self, stop):
+        self._stop_actors(stop)
+        self.current = None
+        return super().interrupted(stop)
+
+    def _stop_actors(self, stop):
+        """Asks the actors that are running to stop, and collects their
+        chains. After a 'finish_iteration' signal, it waits for the
+        iterations to finish, unless an 'immediate' signal comes."""
+
+        immediate = not stop.finished_iteration
+        self._request_stop(stop.signal_name, immediate)
+        self._wait_for_actors(PARALLEL_STOP_TIMEOUT if immediate else None)
+
+    def _request_stop(self, signal_name, immediate):
+        for i in self.refs.values():
+            self.actors[i].request_stop.remote(signal_name, immediate)
+
+    def _wait_for_actors(self, timeout):
+        import ray
+
+        failures = {}
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.refs and (deadline is None or time.monotonic() < deadline):
+            ready, _ = ray.wait(
+                list(self.refs), num_returns=len(self.refs), timeout=PARALLEL_POLL_INTERVAL
+            )
+            for ref in ready:
+                i = self.refs.pop(ref)
+                try:
+                    output = ray.get(ref)
+                except Exception:
+                    self._take_latest(i)
+                    continue
+                self._collect(i, output, failures)
+
+            # an 'immediate' signal while waiting for iterations to finish.
+            if deadline is None and self.interrupt.immediate_requested:
+                self._request_stop(self.interrupt.signal_name, immediate=True)
+                deadline = time.monotonic() + PARALLEL_STOP_TIMEOUT
+
+        # actors that did not answer: their latest periodic copy, if any.
+        for i in list(self.refs.values()):
+            self._take_latest(i)
+        if self.refs:
+            warnings.warn(
+                "Chain(s) {} did not stop in time; their state is saved as it was "
+                "before (from the latest periodic checkpoint, if any).".format(
+                    sorted(self.refs.values())
+                )
+            )
+        self.refs = {}
+
+
 class _Keep:
     def __repr__(self):
         return "<as saved>"
@@ -1006,6 +1129,8 @@ def resume(
     checkpoint_interval=_KEEP,
     handle_signals=_KEEP,
     interrupt_signals=_KEEP,
+    force_sequential=_KEEP,
+    force_progress_bar=_KEEP,
 ):
     """Continues sampling from a checkpoint, written by tinyDA.sample() when
     sampling stopped early (or periodically), or by tinyDA.save_checkpoint().
@@ -1050,6 +1175,12 @@ def resume(
         See tinyDA.sample(). Default is the setting of the run.
     interrupt_signals : dict or None, optional
         See tinyDA.sample(). Default is the setting of the run.
+    force_sequential : bool, optional
+        See tinyDA.sample(). Default is the setting of the run. A run can
+        be resumed in parallel even if it was sequential, and the other
+        way round, with the same result.
+    force_progress_bar : bool, optional
+        See tinyDA.sample(). Default is the setting of the run.
 
     Returns
     ----------
@@ -1065,7 +1196,8 @@ def resume(
         path = None
     else:
         path = checkpoint
-        checkpoint = load_checkpoint(path, posteriors=posteriors)
+        # the biases are set for each chain when it continues.
+        checkpoint = load_checkpoint(path, posteriors=posteriors, apply_biases=False)
 
     if checkpoint["missing_posteriors"]:
         raise ValueError(
@@ -1118,6 +1250,10 @@ def resume(
     if interrupt_signals is not _KEEP:
         settings["interrupt_signals"] = interrupt_signals
     settings["interrupt_signals"] = check_interrupt_signals(settings["interrupt_signals"])
+    if force_sequential is not _KEEP:
+        settings["force_sequential"] = force_sequential
+    if force_progress_bar is not _KEEP:
+        settings["force_progress_bar"] = force_progress_bar
 
     # the posteriors, coarsest first, for the chains that are not started.
     if posteriors is None:
@@ -1128,10 +1264,14 @@ def resume(
         posteriors = [posteriors]
     if posteriors is None:
         raise ValueError("The checkpoint has no posteriors; pass them to tinyDA.resume().")
+    # the posteriors of the run are new if they were given; otherwise they
+    # are the saved ones, which may hold the bias of a chain, so their state
+    # from before the run is used for new chains.
+    given = checkpoint.get("posteriors_given", False)
+    fresh_likelihoods = None if given else checkpoint.get("fresh_likelihoods")
     posteriors = list(posteriors)
 
-    for chain in started:
-        _check_resumable(chain)
+    archive_manager = _reconnect(chains, pending, checkpoint.get("dream_archive"))
 
     # the chains continue, as far as the failure handling goes, as new.
     options = _chain_failure_options(
@@ -1155,23 +1295,53 @@ def resume(
         for entry in pending:
             entry["rng_state"] = states[entry["chain"]]
 
-    run = _SequentialRun(posteriors, settings, chains, pending, checkpoint.get("seed"))
+    run = _make_run(
+        posteriors,
+        settings,
+        chains,
+        pending,
+        checkpoint.get("seed"),
+        archive_manager,
+        fresh_likelihoods=fresh_likelihoods,
+        chain_biases=checkpoint.get("chain_biases"),
+    )
     return run.run()
 
 
-def _check_resumable(chain):
-    """Proposals that use Ray (MultipleTry, DREAM) lose their connections
-    in a checkpoint. Reconnecting them is not supported yet."""
-
-    proposal = chain.proposal
+def _coarsest_proposal(proposal):
     while hasattr(proposal, "is_local"):  # MLDA levels
         proposal = proposal.proposal
+    return proposal
 
-    if isinstance(getattr(proposal, "posteriors", None), list) and None in proposal.posteriors:
-        raise NotImplementedError(
-            "Resuming a chain with a MultipleTry proposal is not supported yet."
-        )
-    if hasattr(proposal, "archive_reference") and proposal.archive_reference is None:
-        raise NotImplementedError(
-            "Resuming a chain with a DREAM proposal is not supported yet."
-        )
+
+def _reconnect(chains, pending, dream_archive):
+    """Creates the Ray actors of proposals again, which are not saved in
+    checkpoints: the remote posteriors of MultipleTry, and the shared
+    archive of DREAM (filled with its saved contents). The adaptation of
+    the proposals is kept. Returns the archive manager, if any."""
+
+    started = [chain for chain in chains if chain is not None]
+    proposals = [_coarsest_proposal(chain.proposal) for chain in started]
+    proposals += [_coarsest_proposal(entry["proposal"]) for entry in pending]
+
+    # MultipleTry: the chains that have been set up get new remote posteriors.
+    for chain in started:
+        proposal = _coarsest_proposal(chain.proposal)
+        if hasattr(proposal, "reconnect") and hasattr(proposal, "posteriors"):
+            proposal.reconnect(get_posteriors(chain)[0])
+
+    # DREAM: a new shared archive.
+    archive_manager = None
+    shared = [p for p in proposals if isinstance(p, SharedArchiveProposal)]
+    if shared:
+        import ray
+
+        if not ray.is_initialized():
+            ray.init()
+        archive_manager = ArchiveManager.remote(chain_count=len(chains))
+        if dream_archive is not None:
+            ray.get(archive_manager.set_state.remote(dream_archive))
+        for proposal in shared:
+            proposal.link_archive(archive_manager)
+
+    return archive_manager

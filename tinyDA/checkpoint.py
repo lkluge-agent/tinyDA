@@ -190,8 +190,11 @@ def _format_error(error):
 
 
 def _format_traceback(error):
-    if error is None or error.__traceback__ is None:
+    if error is None:
         return ""
+    if error.__traceback__ is None:
+        # e.g. an error from a Ray actor, which sends its traceback as text.
+        return getattr(error, "_tinyDA_traceback", "")
     return "".join(
         traceback.format_exception(type(error), error, error.__traceback__)
     )
@@ -281,6 +284,52 @@ def _load_posteriors(blobs, n_posteriors, info):
     return posteriors
 
 
+def likelihood_states(posteriors):
+    """Returns shallow copies of the attributes of the likelihoods of the
+    given posteriors that have an adaptive error model (a set_bias()
+    method), and None for the others. set_likelihood_states() puts them
+    back. tinyDA replaces the bias when it changes, rather than changing it
+    in place, so shallow copies are enough."""
+
+    states = []
+    for posterior in posteriors or []:
+        likelihood = getattr(posterior, "likelihood", None)
+        if callable(getattr(likelihood, "set_bias", None)):
+            states.append(dict(likelihood.__dict__))
+        else:
+            states.append(None)
+    return states
+
+
+def set_likelihood_states(posteriors, states):
+    """Puts back the states returned by likelihood_states()."""
+
+    for posterior, state in zip(posteriors or [], states or []):
+        if state is not None:
+            posterior.likelihood.__dict__.clear()
+            posterior.likelihood.__dict__.update(state)
+
+
+def set_chain_biases(chain, biases):
+    """Puts back the saved state of the adaptive error model of each level
+    of a chain in its likelihoods: the attributes of the likelihood (see
+    likelihood_states()), or, from older checkpoints, the arguments of
+    set_bias()."""
+
+    for posterior, bias in zip(get_posteriors(chain), biases or []):
+        likelihood = getattr(posterior, "likelihood", None)
+        if bias is None or not callable(getattr(likelihood, "set_bias", None)):
+            continue
+        if isinstance(bias, dict):
+            # the whole state: set_bias() does not always compute everything
+            # again (e.g. the inverse covariance), so the arguments alone
+            # would not give the same likelihood.
+            likelihood.__dict__.clear()
+            likelihood.__dict__.update(bias)
+        else:
+            likelihood.set_bias(*bias)
+
+
 def _get_likelihood_bias(posterior):
     """Returns the arguments of the last set_bias() call of the likelihood
     of a posterior (the state of an adaptive error model), or None."""
@@ -310,6 +359,7 @@ def save_checkpoint(
     seed=None,
     dream_archive=None,
     posteriors=None,
+    fresh_likelihoods=None,
 ):
     """Saves the state of a sampler to a file, from which sampling can be
     resumed.
@@ -345,6 +395,10 @@ def save_checkpoint(
         The posteriors of the run, coarsest first, for the chains that have
         not been started. Default is None, which uses those of the first
         started chain.
+    fresh_likelihoods : list or None, optional
+        The state of the likelihoods of the run's posteriors before any
+        chain was built (see likelihood_states()), from which chains that
+        have not been started start.
 
     Returns
     ----------
@@ -361,6 +415,7 @@ def save_checkpoint(
         posteriors = get_posteriors(started[0])
     if posteriors is not None and not isinstance(posteriors, (list, tuple)):
         posteriors = [posteriors]
+    n_levels = len(posteriors) if posteriors is not None else None
 
     all_settings = get_settings(started[0]) if started else {}
     all_settings.update(settings or {})
@@ -382,6 +437,15 @@ def save_checkpoint(
         "seed": seed,
         "dream_archive": dream_archive,
         "posteriors": list(posteriors) if posteriors is not None else None,
+        "fresh_likelihoods": fresh_likelihoods,
+        # the state of the adaptive error model of each chain, which is kept
+        # in the likelihoods; chains can share posteriors, so the state is
+        # set again for each chain before it continues.
+        "chain_biases": {
+            i: likelihood_states(get_posteriors(chain))
+            for i, chain in enumerate(chains)
+            if chain is not None
+        },
     }
 
     # register the posteriors of each level first, so that their levels are
@@ -415,7 +479,7 @@ def save_checkpoint(
         )
 
     container = {
-        "n_levels": len(posteriors) if posteriors is not None else None,
+        "n_levels": n_levels,
         "likelihood_biases": {
             key: _get_likelihood_bias(posterior) for key, posterior in enumerate(posteriors)
         },
@@ -443,7 +507,7 @@ def save_checkpoint(
     return path
 
 
-def load_checkpoint(path, posteriors=None):
+def load_checkpoint(path, posteriors=None, apply_biases=True):
     """Loads a checkpoint written by tinyDA.save_checkpoint() (or by
     tinyDA.sample() when sampling stopped).
 
@@ -455,6 +519,10 @@ def load_checkpoint(path, posteriors=None):
         Posteriors to use instead of the saved ones, coarsest first, as
         passed to tinyDA.sample(). They are needed if a posterior could not
         be saved. Default is None, which uses the saved posteriors.
+    apply_biases : bool, optional
+        Whether to set the bias of adaptive error models in the given
+        posteriors (that of the last chain, if they are shared). Default is
+        True. tinyDA.resume() sets it for each chain instead.
 
     Returns
     ----------
@@ -512,7 +580,8 @@ def load_checkpoint(path, posteriors=None):
 
         # the state of the adaptive error models is kept in the likelihoods
         # (the bias), which were replaced, so it is set again.
-        for key, bias in container.get("likelihood_biases", {}).items():
+        biases = container.get("likelihood_biases", {}) if apply_biases else {}
+        for key, bias in biases.items():
             likelihood = getattr(loaded[key], "likelihood", None)
             if bias is not None and callable(getattr(likelihood, "set_bias", None)):
                 likelihood.set_bias(*bias)
@@ -536,6 +605,7 @@ def load_checkpoint(path, posteriors=None):
         for chain in chains
     ]
     body["missing_posteriors"] = missing
+    body["posteriors_given"] = posteriors is not None
 
     return body
 

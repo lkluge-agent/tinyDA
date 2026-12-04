@@ -1,5 +1,10 @@
-import ray
+import pickle
+import threading
+import time
 import warnings
+
+import ray
+import ray.cloudpickle as cloudpickle
 
 from itertools import compress
 import numpy as np
@@ -9,6 +14,14 @@ from .chain import Chain, DAChain, MLDAChain
 from .proposal import *
 from .link import FailedLink
 from .exceptions import ModelEvaluationError
+from .interrupt import (
+    AsyncInterrupted,
+    Interrupted,
+    clear_interrupt,
+    interrupt_requested,
+    raise_in_thread,
+    request_interrupt,
+)
 
 
 class ParallelChain:
@@ -295,6 +308,119 @@ class RemoteMLDAChain(MLDAChain):
         return self
 
 
+@ray.remote(max_concurrency=4)
+class _ChainActor:
+    """Runs one chain of a parallel run (see tinyDA.sampler._ParallelRun).
+
+    The chain is built in the actor, from its pending entry, or continued
+    from a chain object. Failures and interruptions do not raise: run()
+    returns the chain, rolled back to its last complete iteration, with a
+    status, so that the other chains can finish and all can be saved.
+
+    The actor is threaded: while run() samples, request_stop() asks it to
+    stop, after the iteration in progress or at once (rolling the iteration
+    back), and get_latest() returns the chain as it was after an iteration,
+    for periodic checkpoints.
+    """
+
+    def __init__(self, posteriors, settings, chain=None, entry=None):
+        import copy
+
+        # Ray passes numpy arrays read-only (without copying them), but
+        # chains change some arrays in place, so the actor works on copies.
+        self.posteriors = posteriors
+        self.settings = settings
+        self.chain = copy.deepcopy(chain)
+        self.entry = copy.deepcopy(entry)
+        self.interval = None
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread_id = None
+        self._stop = None
+        self._latest = None
+        self._last_snapshot = time.monotonic()
+
+    def run(self, iterations, interval=None, progressbar=False):
+        from .sampler import _build_chain
+        from .checkpoint import iterations_completed
+
+        self.interval = interval
+        status, error = "complete", None
+
+        try:
+            with self._lock:
+                self._thread_id = threading.get_ident()
+                self._running = True
+            try:
+                if self._stop is not None:
+                    raise Interrupted(self._stop, finished_iteration=True)
+
+                if self.chain is None:
+                    self.chain = _build_chain(self.posteriors, self.settings, self.entry)
+                    self.entry = None
+
+                remaining = iterations - iterations_completed(self.chain)
+                if remaining > 0:
+                    self.chain.sample(
+                        remaining, progressbar=progressbar, callback=self._after_iteration
+                    )
+            finally:
+                with self._lock:
+                    self._running = False
+
+        except Interrupted as stop:
+            status, error = "interrupted", stop
+
+        except ModelEvaluationError as failure:
+            if interrupt_requested() is not None:
+                status, error = "interrupted", Interrupted(interrupt_requested())
+            else:
+                status, error = "failed", failure
+
+        if status == "interrupted" and self.chain is not None:
+            self.chain.failure = None
+
+        # the traceback is not pickled with the error, so it is sent as text.
+        trace = ""
+        if status == "failed":
+            import traceback
+
+            trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        # the chain is pickled here: arrays that Ray passes directly are
+        # read-only in the driver, and would stay so in the checkpoint.
+        chain = cloudpickle.dumps(self.chain) if self.chain is not None else None
+        return {"status": status, "chain": chain, "error": error, "traceback": trace}
+
+    def _after_iteration(self, chain):
+        if self._stop is not None:
+            raise Interrupted(self._stop, finished_iteration=True)
+        if self.interval is not None:
+            now = time.monotonic()
+            if now - self._last_snapshot >= self.interval:
+                self._latest = cloudpickle.dumps(chain)
+                self._last_snapshot = now
+
+    def request_stop(self, signal_name, immediate=False):
+        """Asks the chain to stop after the iteration in progress, or at once
+        (immediate), rolling the iteration back."""
+
+        self._stop = signal_name
+        request_interrupt(signal_name)
+        if immediate:
+            with self._lock:
+                if self._running:
+                    raise_in_thread(self._thread_id, AsyncInterrupted)
+
+    def get_latest(self):
+        """Returns the chain, pickled after an iteration (see run()), or
+        None."""
+
+        return self._latest
+
+    def ping(self):
+        return True
+
+
 class MultipleTry(Proposal):
 
     """Multiple-Try proposal (Liu et al. 2000), which will take any other
@@ -354,6 +480,15 @@ class MultipleTry(Proposal):
         self.posteriors = [
             RemotePosterior.remote(kwargs["posterior"]) for i in range(self.k)
         ]
+
+    def reconnect(self, posterior):
+        """Creates the remote posteriors again, e.g. after loading a
+        checkpoint (they are Ray actors, which are not saved), without
+        setting up the kernel again, so that its adaptation is kept."""
+
+        if not ray.is_initialized():
+            ray.init()
+        self.posteriors = [RemotePosterior.remote(posterior) for i in range(self.k)]
 
     def adapt(self, **kwargs):
         # this method is not adaptive in its own, but its kernel might be.
@@ -469,6 +604,15 @@ class ArchiveManager:
             self.shared_archive[chain_id] = np.vstack((self.shared_archive[chain_id], sample))
         except ValueError:
             self.shared_archive[chain_id] = sample
+
+    def get_state(self):
+        """Returns the archive of each chain, to save it."""
+        return list(self.shared_archive)
+
+    def set_state(self, shared_archive):
+        """Restores the archives returned by get_state()."""
+        self.shared_archive = list(shared_archive)
+        self.chain_count = len(self.shared_archive)
 
     def get_archive(self):
         try:

@@ -896,9 +896,47 @@ For each case, check that:
    * A second "immediate" signal restores the previous handlers and raises
      `KeyboardInterrupt`, also while the checkpoint is written (the temporary
      file is removed).
-   * Parallel mode keeps its old behaviour until step 8.
-8. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
-   `MultipleTry` / `DREAM`, with tests F and test 42.
+   * Parallel mode was added in step 8.
+8. **Done.** Ray: failure capture inside actors, stopping, reconnecting
+   `MultipleTry` / `DREAM`, with tests F and test 42 (`tests/test_parallel.py`).
+   Notes:
+   * `sample()` and `resume()` use one driver for both modes: `_make_run()`
+     picks `_SequentialRun` or `_ParallelRun`. Parallel is used with Ray, more
+     than one chain still to run, no `MultipleTry` (it uses Ray itself) and
+     without `force_sequential`. The old `_sample_parallel*` helpers are gone;
+     the legacy `ParallelChain` classes are unchanged but no longer used by
+     `sample()`.
+   * Each chain runs in a threaded `_ChainActor` (`tinyDA/ray.py`) that builds
+     or continues the chain, returns `complete` / `interrupted` / `failed` with
+     the chain (pickled, so arrays are writable in the driver), and keeps a
+     pickled copy after each `checkpoint_interval`. `request_stop()` stops after
+     the iteration, or at once by raising `AsyncInterrupted` in the sampling
+     thread (rolled back like a signal).
+   * The driver polls `ray.wait()` every 0.05 s. Immediate signals only set a
+     flag there (`raise_immediately=False`), because raising inside `ray.wait()`
+     gives a `SystemError`. On a signal it asks all actors to stop and waits up
+     to `PARALLEL_STOP_TIMEOUT` (10 s); a chain that does not stop in time is
+     saved from its latest periodic copy, with a warning.
+   * A failed chain (checkpoint/raise mode, or reject mode at the limit) lets
+     the other chains finish, then the run saves and stops. An actor that dies
+     (not a model failure) is saved from its latest copy, or from before; the
+     others finish, the state is saved and the error is raised.
+   * `ray.init()` is only called when Ray is not initialised yet: it reinstalls
+     its own SIGTERM handler each time.
+   * Actors deepcopy the chain and pending entry, since Ray passes numpy arrays
+     read-only.
+   * Shared likelihood state: sequential runs share the posteriors, so the
+     adaptive error model bias of one chain leaked into the next (also before
+     this branch). New chains now start from the likelihoods as they were
+     before any chain (`fresh_likelihoods`), and continuing chains get their
+     own full likelihood state back (`chain_biases`, the likelihood attributes,
+     since `set_bias()` does not always compute the inverse covariance again).
+     Sequential and parallel runs now give the same result.
+   * `MultipleTry.reconnect()` creates the remote posteriors again on resume,
+     keeping the kernel's adaptation. DREAM's shared archive is saved
+     (`ArchiveManager.get_state()`) and a new manager is created from it on
+     resume. Archive entries of an iteration that was rolled back are not
+     removed.
 9. Docs: an example model wrapper with a timeout, a SLURM job-script example with
    `--signal`, the statistical caveat, and an example notebook.
 

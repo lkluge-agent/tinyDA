@@ -185,3 +185,70 @@ class CatchingModel(SignalingModel):
             return super().__call__(theta)
         except BaseException:
             return None
+
+
+class OnceModel(FailingModel):
+    """A working model that does something once across all processes (the
+    Ray actors each have their own copy of the model): on the given call,
+    the first copy that removes the token file raises, exits its process,
+    or sends a signal to the driver (target_pid), then optionally sleeps."""
+
+    def __init__(self, base, call, token, action="raise", signal_name=None,
+                 target_pid=None, sleep=0.0, delay=0.0):
+        super().__init__(base, ())
+        self.call = call
+        self.token = str(token)
+        self.action = action
+        self.signal_name = signal_name
+        self.target_pid = target_pid
+        self.sleep = sleep
+        self.delay = delay
+        with open(self.token, "w") as file:
+            file.write("token")
+
+    def _claim(self):
+        import os
+
+        try:
+            os.remove(self.token)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def __call__(self, theta):
+        import os
+        import signal
+        import time
+
+        self.calls += 1
+        # slow enough that the chains are still running when the driver
+        # reacts.
+        time.sleep(self.delay)
+        if self.calls == self.call and self._claim():
+            if self.action == "raise":
+                raise RuntimeError("simulated model crash")
+            if self.action == "exit":
+                os._exit(1)
+            if self.action == "signal":
+                os.kill(self.target_pid, getattr(signal, self.signal_name))
+                time.sleep(self.sleep)
+        return self.base(theta)
+
+
+class LocalFailingModel(FailingModel):
+    """Like FailingModel, but it only fails in the process that created it,
+    not in copies sent to Ray actors (e.g. MultipleTry's remote
+    posteriors)."""
+
+    def __init__(self, base=identity_model, fail_on_calls=()):
+        import os
+
+        super().__init__(base, fail_on_calls)
+        self.pid = os.getpid()
+
+    def __call__(self, theta):
+        import os
+
+        if os.getpid() != self.pid:
+            return self.base(theta)
+        return super().__call__(theta)

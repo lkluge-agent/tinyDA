@@ -42,6 +42,10 @@ INTERRUPT_MODES = ("immediate", "finish_iteration")
 # the interrupt handler that is active in this process, if any.
 _active = None
 
+# a stop requested by another process (the driver of a parallel run asks its
+# Ray actors to stop), see request_interrupt().
+_requested = None
+
 
 class Interrupted(BaseException):
     """Raised inside tinyDA when sampling is interrupted by a signal. It is a
@@ -96,7 +100,51 @@ def interrupt_requested():
     """Returns the name of the signal that interrupts sampling in this
     process, or None."""
 
-    return _active.signal_name if _active is not None else None
+    if _active is not None and _active.signal_name is not None:
+        return _active.signal_name
+    return _requested
+
+
+def request_interrupt(signal_name):
+    """Marks sampling in this process as interrupted by the given signal,
+    without a signal handler, e.g. in a Ray actor that the driver asked to
+    stop. Model failures are then part of the interruption."""
+
+    global _requested
+    _requested = signal_name
+
+
+def clear_interrupt():
+    """Undoes request_interrupt()."""
+
+    global _requested
+    _requested = None
+
+
+class AsyncInterrupted(Interrupted):
+    """Interrupted, raised in a thread from another thread (see
+    raise_in_thread()), which can only raise an exception class: the
+    signal is the one passed to request_interrupt()."""
+
+    def __init__(self, *args):
+        super().__init__(args[0] if args else (interrupt_requested() or "SIGINT"))
+
+
+def raise_in_thread(thread_id, exception_class=AsyncInterrupted):
+    """Raises exception_class in the thread with the given id, as soon as it
+    runs Python code again (a call into C, e.g. a sleep or a wait for a
+    subprocess, is finished first). Returns whether the thread was found."""
+
+    import ctypes
+
+    found = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread_id), ctypes.py_object(exception_class)
+    )
+    if found > 1:
+        # more than one thread was affected, which must not happen: undo.
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), None)
+        return False
+    return found == 1
 
 
 def raise_if_interrupted(error=None):
@@ -120,9 +168,23 @@ class GracefulInterrupt:
         Whether a signal asked to stop after the iteration in progress.
     """
 
-    def __init__(self, interrupt_signals=None, enabled=True):
+    def __init__(self, interrupt_signals=None, enabled=True, raise_immediately=True):
+        """
+        Parameters
+        ----------
+        interrupt_signals : dict or None, optional
+            The signals and their modes, see tinyDA.sample().
+        enabled : bool, optional
+            Whether to install the handlers. Default is True.
+        raise_immediately : bool, optional
+            Whether an 'immediate' signal raises Interrupted from the
+            handler (default), or only sets a flag that check() raises.
+            The latter is needed where the main thread waits in code that
+            does not handle exceptions from signal handlers, e.g. ray.wait().
+        """
         self.modes = check_interrupt_signals(interrupt_signals)
         self.enabled = enabled
+        self.raise_immediately = raise_immediately
         self.signal_name = None
         self.stop_requested = False
         self._immediate = False
@@ -179,7 +241,9 @@ class GracefulInterrupt:
                 )
             self._immediate = True
             self.signal_name = name
-            raise Interrupted(name)
+            if self.raise_immediately:
+                raise Interrupted(name)
+            return
 
         # finish_iteration: only remember it; the samplers check it at the end
         # of each iteration.
@@ -187,9 +251,17 @@ class GracefulInterrupt:
         if self.signal_name is None:
             self.signal_name = name
 
-    def check(self):
-        """Called at the end of each iteration: raises Interrupted if a
-        signal asked to stop after the iteration."""
+    @property
+    def immediate_requested(self):
+        """Whether a signal asked to stop at once."""
+        return self._immediate
 
+    def check(self):
+        """Called at the end of each iteration (or, without
+        raise_immediately, regularly): raises Interrupted if a signal asked
+        to stop."""
+
+        if self._immediate and not self.raise_immediately:
+            raise Interrupted(self.signal_name)
         if self.stop_requested:
             raise Interrupted(self.signal_name, finished_iteration=True)

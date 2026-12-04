@@ -457,21 +457,3 @@ def test_resume_from_loaded_checkpoint(tmp_path):
 
     with pytest.raises(ValueError, match="pass the path"):
         tda.resume(checkpoint, posteriors=posteriors_for("MH"))
-
-
-def test_resume_multiple_try_is_not_supported_yet(tmp_path):
-    pytest.importorskip("ray")
-    from tinyDA.ray import MultipleTry
-
-    path = tmp_path / "checkpoint.pkl"
-    with pytest.warns(UserWarning):
-        tda.sample(
-            posteriors_for("MH", failing("MH", 0, {12})),
-            MultipleTry(PROPOSALS["grw"](), 2),
-            ITERATIONS,
-            initial_parameters=np.zeros(2),
-            on_model_failure="checkpoint",
-            checkpoint_path=path,
-        )
-    with pytest.raises(NotImplementedError, match="MultipleTry"):
-        tda.resume(path)
