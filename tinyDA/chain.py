@@ -9,6 +9,7 @@ from .proposal import *
 from .utils import *
 from .exceptions import ModelEvaluationError
 from .failures import FailureTracker, create_initial_links
+from .rng import init_with_chain_rng, with_chain_rng
 
 
 class Chain:
@@ -42,6 +43,7 @@ class Chain:
         Runs the MCMC for the specified number of iterations.
     """
 
+    @init_with_chain_rng
     def __init__(
         self,
         posterior,
@@ -73,6 +75,12 @@ class Chain:
             With on_model_failure='reject' and no initial_parameters, how
             many initial points to draw from the prior until the model
             evaluation works. Default is 10.
+        rng_state : tuple or None, optional
+            The state of the chain's own random number stream, in the format
+            of np.random.get_state(). The chain then uses its own stream
+            when it is built and sampled, and leaves the global numpy
+            generator unchanged. Default is None, which uses the global
+            numpy generator directly.
         """
 
         # internalise the posterior and the proposal
@@ -111,6 +119,7 @@ class Chain:
     def failed_evaluations(self):
         return self.failures.failed_evaluations
 
+    @with_chain_rng
     def sample(self, iterations, progressbar=True):
         """
         Parameters
@@ -235,6 +244,7 @@ class DAChain:
         Runs the MCMC for the specified number of iterations.
     """
 
+    @init_with_chain_rng
     def __init__(
         self,
         posterior_coarse,
@@ -290,6 +300,9 @@ class DAChain:
             With on_model_failure='reject' and no initial_parameters, how
             many initial points to draw from the prior until the model
             evaluations work. Default is 10.
+        rng_state : tuple or None, optional
+            The state of the chain's own random number stream, see
+            tinyDA.Chain. Default is None.
         """
 
         # internalise posteriors and the proposal
@@ -407,6 +420,7 @@ class DAChain:
             # this private method always returns -1
             self._get_proposal_index = self._get_fixed_proposal_index
 
+    @with_chain_rng
     def sample(self, iterations, progressbar=True):
         """
         Parameters
@@ -694,6 +708,7 @@ class MLDAChain:
         Runs the MCMC for the specified number of iterations.
     """
 
+    @init_with_chain_rng
     def __init__(
         self,
         posteriors,
@@ -744,6 +759,9 @@ class MLDAChain:
             With on_model_failure='reject' and no initial_parameters, how
             many initial points to draw from the prior until the model
             evaluations on all levels work. Default is 10.
+        rng_state : tuple or None, optional
+            The state of the chain's own random number stream, see
+            tinyDA.Chain. Default is None.
         """
 
         # internalise the finest posterior and set the level.
@@ -857,6 +875,7 @@ class MLDAChain:
     def failed_evaluations(self):
         return self.failures.failed_evaluations
 
+    @with_chain_rng
     def sample(self, iterations, progressbar=True):
         """
         Parameters

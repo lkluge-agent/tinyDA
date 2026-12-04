@@ -5,9 +5,10 @@ from numpy.linalg import inv
 
 from .link import Link
 from .exceptions import ModelEvaluationError
+from .rng import GlobalRNGState
 
 
-class Posterior:
+class Posterior(GlobalRNGState):
     """Posterior connects the prior, likelihood and model to produce MCMC
     samples (Links). The create_link-method calls evaluate_model, which is the
     key method in this class. It must be overwritten through inheritance to

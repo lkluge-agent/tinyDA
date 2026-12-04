@@ -1,7 +1,6 @@
 # external imports
 import time
 import warnings
-import random
 from copy import deepcopy
 
 import numpy as np
@@ -15,9 +14,10 @@ import ray
 from .utils import RecursiveSampleMoments, grad_log_p, grad_log_l
 from .exceptions import ModelEvaluationError
 from .failures import FailureTracker
+from .rng import GlobalRNGState
 
 
-class Proposal:
+class Proposal(GlobalRNGState):
     """Base proposal.
 
     Only used for inheritance.
@@ -760,7 +760,11 @@ class DREAMZ(GaussianRandomWalk):
         # draw initial archive with latin hypercube sampling.
         if self.Z_method == "lhs":
             try:
-                lhs = stats.qmc.LatinHypercube(d=self.d)
+                # seed from the global numpy generator, so that the
+                # archive is reproducible.
+                lhs = stats.qmc.LatinHypercube(
+                    d=self.d, seed=np.random.randint(0, 2**32, dtype=np.uint64)
+                )
                 self.Z = lhs.random(n=self.M)
                 self.Z = prior.ppf(self.Z)
                 return
@@ -1261,8 +1265,9 @@ class PoissonPointProposal(GaussianRandomWalk):
         return y
 
     def shuffle(self, x):
-        # randomly shuffle all the points.
-        return random.sample(x, len(x))
+        # randomly shuffle all the points, using the global numpy
+        # generator, so that it is reproducible.
+        return [x[i] for i in np.random.permutation(len(x))]
 
     def swap(self, x):
         y = deepcopy(x)

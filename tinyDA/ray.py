@@ -48,6 +48,7 @@ class ParallelChain:
         on_model_failure="reject",
         max_consecutive_failures=3,
         max_initial_draws=10,
+        rng_states=None,
     ):
         """
         Parameters
@@ -71,6 +72,10 @@ class ParallelChain:
         max_initial_draws : int, optional
             How many initial points to draw from the prior, see
             tinyDA.Chain. Default is 10.
+        rng_states : list or None, optional
+            The state of each chain's own random number stream, see
+            tinyDA.rng.spawn_chain_states(). Default is None, which leaves
+            the chains' random numbers unseeded.
         """
 
         # internalise the posterior and proposal.
@@ -92,6 +97,11 @@ class ParallelChain:
             "max_initial_draws": max_initial_draws,
         }
 
+        # set the random number streams of the chains.
+        if rng_states is None:
+            rng_states = [None] * n_chains
+        self.rng_states = rng_states
+
         # initialise Ray.
         ray.init(ignore_reinit_error=True)
 
@@ -102,6 +112,7 @@ class ParallelChain:
                 self.proposal[i],
                 self.initial_parameters[i],
                 **self.failure_options,
+                rng_state=self.rng_states[i],
             )
             for i in range(self.n_chains)
         ]
@@ -139,6 +150,7 @@ class ParallelDAChain(ParallelChain):
         on_model_failure="reject",
         max_consecutive_failures=3,
         max_initial_draws=10,
+        rng_states=None,
     ):
         # internalise posteriors, proposal and subchain length.
         self.posterior_coarse = posterior_coarse
@@ -168,6 +180,11 @@ class ParallelDAChain(ParallelChain):
             "max_initial_draws": max_initial_draws,
         }
 
+        # set the random number streams of the chains.
+        if rng_states is None:
+            rng_states = [None] * n_chains
+        self.rng_states = rng_states
+
         # initialise Ray.
         ray.init(ignore_reinit_error=True)
 
@@ -183,6 +200,7 @@ class ParallelDAChain(ParallelChain):
                 self.adaptive_error_model,
                 self.store_coarse_chain,
                 **self.failure_options,
+                rng_state=self.rng_states[i],
             )
             for i in range(self.n_chains)
         ]
@@ -202,6 +220,7 @@ class ParallelMLDAChain(ParallelChain):
         on_model_failure="reject",
         max_consecutive_failures=3,
         max_initial_draws=10,
+        rng_states=None,
     ):
         # internalise posteriors, proposal and subchain length.
         self.posteriors = posteriors
@@ -230,6 +249,11 @@ class ParallelMLDAChain(ParallelChain):
             "max_initial_draws": max_initial_draws,
         }
 
+        # set the random number streams of the chains.
+        if rng_states is None:
+            rng_states = [None] * n_chains
+        self.rng_states = rng_states
+
         # initialise Ray.
         ray.init(ignore_reinit_error=True)
 
@@ -244,6 +268,7 @@ class ParallelMLDAChain(ParallelChain):
                 self.adaptive_error_model,
                 self.store_coarse_chain,
                 **self.failure_options,
+                rng_state=self.rng_states[i],
             )
             for i in range(self.n_chains)
         ]

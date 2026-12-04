@@ -780,8 +780,24 @@ For each case, check that:
      its own, so that it can draw again.
    * `tests/conftest.py` puts `tests/` on `PYTHONPATH` so that Ray workers can
      import the test models.
-3. Seeding per chain (`rng.py`, `seed`), with tests I. This comes first so that
-   the rollback and the checkpoints can be built on each chain's own random state.
+3. **Done.** Seeding per chain (`rng.py`, `seed`), with tests I
+   (`tests/test_seeding.py`). This comes first so that the rollback and the
+   checkpoints can be built on each chain's own random state. Notes:
+   * Chains take `rng_state=` and use it in `__init__` and `sample()` (decorators
+     in `rng.py`). Without it, they use the global generator as before. Ray
+     actors get it the same way, so sequential and parallel runs are identical.
+   * `sample()` returns `"seed"` (the root entropy).
+   * Fixed: scipy distributions that are pickled (sent to Ray actors) or
+     deep-copied (`sample()` copies the proposal per chain) drew from a frozen
+     copy of the global generator. Parallel chains got the same draws from the
+     prior, and in parallel mode since step 2 they would all have started at the
+     same point. Copies of an `IndependenceSampler` drew the same proposals.
+     `Posterior` and `Proposal` now point such distributions back to the global
+     generator (`GlobalRNGState` mixin). A distribution with its own
+     `random_state` is left alone.
+   * Also seeded from the stream now: DREAMZ's Latin hypercube archive (it used
+     fresh OS entropy) and `PoissonPointProposal.shuffle` (it used Python's
+     `random`).
 4. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the
    proposal state helpers (`get_adaptive_state`, pickling hooks), with tests B
    and J.

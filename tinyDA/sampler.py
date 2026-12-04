@@ -9,6 +9,7 @@ from .chain import *
 from .proposal import *
 from .distributions import *
 from .failures import ON_MODEL_FAILURE_OPTIONS
+from .rng import spawn_chain_states
 
 # check if ray is available and set a flag.
 try:
@@ -35,6 +36,7 @@ def sample(
     on_model_failure="reject",
     max_consecutive_failures=3,
     max_initial_draws=10,
+    seed=None,
 ):
     """Returns MCMC samples given a tinyDA.Posterior and a tinyDA.Proposal.
     This function takes as input a tinyDA.Posterior instance, or a list of
@@ -127,6 +129,17 @@ def sample(
         initial points to draw from the prior for each chain until the
         model evaluations work. Default is 10. Initial parameters given by
         the user are never replaced.
+    seed : int, list of int or None, optional
+        Seed for the random numbers. Each chain gets its own random number
+        stream, spawned from the seed with numpy.random.SeedSequence, so
+        the same seed gives the same chains in sequential and parallel
+        mode, and chain i does not depend on n_chains. The global numpy
+        generator is only used to draw a seed if seed is None (default),
+        so calling np.random.seed() before tinyDA.sample() still makes a
+        run reproducible. The seed that was used is returned as 'seed'.
+        Priors with their own random_state, and randomness inside the
+        model, are not covered. With the DREAM proposal, parallel chains
+        share an archive, so parallel runs are not reproducible.
 
     Returns
     ----------
@@ -140,7 +153,9 @@ def sample(
         can be used as input for tinyDA.to_inference_data() to yield an
         arviz.InferenceData object. The key 'failed_evaluations' holds a
         dict with a list of the failed model evaluations of each chain
-        (key: chain index); see tinyDA.failures.FailureTracker.
+        (key: chain index); see tinyDA.failures.FailureTracker. The key
+        'seed' holds the seed, which reproduces the run when it is passed
+        as seed.
     """
 
     if on_model_failure not in ON_MODEL_FAILURE_OPTIONS:
@@ -157,6 +172,10 @@ def sample(
         "max_consecutive_failures": max_consecutive_failures,
         "max_initial_draws": max_initial_draws,
     }
+
+    # give each chain its own random number stream. this is the only use of
+    # the global numpy generator in tinyDA.sample() (when seed is None).
+    seed, rng_states = spawn_chain_states(seed, n_chains)
 
     if subsampling_rate is not None:
         warnings.warn(
@@ -263,7 +282,11 @@ def sample(
     # check if the prior.logpdf() outputs a float
     test_parameters = initial_parameters[0]
     if test_parameters is None:
+        # draw from a separate generator, so that the global one and the
+        # chains' streams are not affected.
+        global_state = np.random.get_state()
         test_parameters = posteriors[0].prior.rvs()
+        np.random.set_state(global_state)
     if not isinstance(posteriors[0].prior.logpdf(test_parameters), float):
         raise TypeError(
             "Prior logpdf method must output a float."
@@ -281,6 +304,7 @@ def sample(
                 n_chains,
                 initial_parameters,
                 failure_options,
+                rng_states,
             )
         # parallel sampling.
         else:
@@ -292,6 +316,7 @@ def sample(
                 initial_parameters,
                 force_progress_bar,
                 failure_options,
+                rng_states,
             )
 
     # delayed acceptance MCMC.
@@ -309,6 +334,7 @@ def sample(
                 adaptive_error_model,
                 store_coarse_chain,
                 failure_options,
+                rng_states,
             )
         # parallel sampling.
         else:
@@ -324,6 +350,7 @@ def sample(
                 store_coarse_chain,
                 force_progress_bar,
                 failure_options,
+                rng_states,
             )
 
     elif n_levels > 2:
@@ -345,6 +372,7 @@ def sample(
                 adaptive_error_model,
                 store_coarse_chain,
                 failure_options,
+                rng_states,
             )
         # parallel sampling.
         else:
@@ -360,13 +388,22 @@ def sample(
                 store_coarse_chain,
                 force_progress_bar,
                 failure_options,
+                rng_states,
             )
+
+    samples["seed"] = seed
 
     return samples
 
 
 def _sample_sequential(
-    posteriors, proposal, iterations, n_chains, initial_parameters, failure_options
+    posteriors,
+    proposal,
+    iterations,
+    n_chains,
+    initial_parameters,
+    failure_options,
+    rng_states,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -375,7 +412,13 @@ def _sample_sequential(
     for i in range(n_chains):
         print("Sampling chain {}/{}".format(i + 1, n_chains))
         chains.append(
-            Chain(posteriors[0], proposal[i], initial_parameters[i], **failure_options)
+            Chain(
+                posteriors[0],
+                proposal[i],
+                initial_parameters[i],
+                **failure_options,
+                rng_state=rng_states[i],
+            )
         )
         chains[i].sample(iterations)
 
@@ -390,6 +433,7 @@ def _sample_parallel(
     initial_parameters,
     force_progress_bar,
     failure_options,
+    rng_states,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -397,7 +441,12 @@ def _sample_parallel(
 
     # create a parallel sampling instance and sample.
     parallel_chain = ParallelChain(
-        posteriors[0], proposal, n_chains, initial_parameters, **failure_options
+        posteriors[0],
+        proposal,
+        n_chains,
+        initial_parameters,
+        **failure_options,
+        rng_states=rng_states,
     )
     parallel_chain.sample(iterations, force_progress_bar)
 
@@ -431,6 +480,7 @@ def _sample_sequential_da(
     adaptive_error_model,
     store_coarse_chain,
     failure_options,
+    rng_states,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -449,6 +499,7 @@ def _sample_sequential_da(
                 adaptive_error_model,
                 store_coarse_chain,
                 **failure_options,
+                rng_state=rng_states[i],
             )
         )
         chains[i].sample(iterations)
@@ -470,6 +521,7 @@ def _sample_parallel_da(
     store_coarse_chain,
     force_progress_bar,
     failure_options,
+    rng_states,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -487,6 +539,7 @@ def _sample_parallel_da(
         adaptive_error_model,
         store_coarse_chain,
         **failure_options,
+        rng_states=rng_states,
     )
     parallel_chain.sample(iterations, force_progress_bar)
     chains = parallel_chain.chains
@@ -554,6 +607,7 @@ def _sample_sequential_mlda(
     adaptive_error_model,
     store_coarse_chain,
     failure_options,
+    rng_states,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -573,6 +627,7 @@ def _sample_sequential_mlda(
                 adaptive_error_model,
                 store_coarse_chain,
                 **failure_options,
+                rng_state=rng_states[i],
             )
         )
         chains[i].sample(iterations)
@@ -596,6 +651,7 @@ def _sample_parallel_mlda(
     store_coarse_chain,
     force_progress_bar,
     failure_options,
+    rng_states,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -614,6 +670,7 @@ def _sample_parallel_mlda(
         adaptive_error_model,
         store_coarse_chain,
         **failure_options,
+        rng_states=rng_states,
     )
     parallel_chain.sample(iterations, force_progress_bar)
     chains = parallel_chain.chains
