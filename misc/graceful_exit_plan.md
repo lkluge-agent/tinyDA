@@ -648,14 +648,14 @@ For each case, check that:
 2. Reject mode in all chain loops, `failed_evaluations`, `max_consecutive_failures`,
    initial-point redraw, with tests G. This alone already makes the astrophysics
    runs survive crashed model runs.
-3. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the
+3. Seeding per chain (`rng.py`, `seed`), with tests I. This comes first so that
+   the rollback and the checkpoints can be built on each chain's own random state.
+4. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the
    proposal state helpers, with tests B.
-4. `checkpoint.py` save/load and pickling hooks, with tests C.
-5. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
+5. `checkpoint.py` save/load and pickling hooks, with tests C.
+6. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
    and E.
-6. Signal handling (`_GracefulInterrupt`), with tests H.
-7. Seeding per chain (`rng.py`, `seed`), with tests I. This must land before
-   step 5's tests for exact resume in parallel mode.
+7. Signal handling (`_GracefulInterrupt`), with tests H.
 8. Ray: failure capture inside actors, `request_stop()`/`get_chain()`, reconnecting
    `MultipleTry` / `DREAM`, with tests F and test 42.
 9. Docs: an example model wrapper with a timeout, a SLURM job-script example with
