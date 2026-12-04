@@ -40,6 +40,10 @@ class Posterior(GlobalRNGState):
         and only recomputes the likelihood.
     """
 
+    # the state of posteriors (e.g. their likelihood's bias) is part of the
+    # chain snapshots, see tinyDA.snapshot.
+    _snapshot_recurse = True
+
     def __init__(self, prior, likelihood, model=None):
         """
         Parameters

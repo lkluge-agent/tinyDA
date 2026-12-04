@@ -38,6 +38,9 @@ class FailureTracker:
         The current iteration of the chain, set by the chain.
     """
 
+    # the failure record is part of the chain snapshots, see tinyDA.snapshot.
+    _snapshot_recurse = True
+
     def __init__(self, on_model_failure="reject", max_consecutive_failures=3):
         """
         Parameters
@@ -64,6 +67,9 @@ class FailureTracker:
         self.failed_evaluations = []
         self.iteration = 0
 
+        # the records of the current streak of failures in a row.
+        self.recent_failures = []
+
     @property
     def rejects(self):
         """Whether failed evaluations are rejected (rather than raised)."""
@@ -78,6 +84,7 @@ class FailureTracker:
         """Registers a successful evaluation, which resets the count of
         failures in a row."""
         self.consecutive_failures = 0
+        self.recent_failures = []
 
     def failure(self, error, level=0, prior=None, start_time=None):
         """Registers a failed evaluation.
@@ -114,16 +121,16 @@ class FailureTracker:
 
         runtime = None if start_time is None else time.perf_counter() - start_time
 
-        self.failed_evaluations.append(
-            {
-                "iteration": self.iteration,
-                "level": level,
-                "parameters": error.parameters,
-                "reason": error.reason,
-                "error": str(error),
-                "runtime": runtime,
-            }
-        )
+        record = {
+            "iteration": self.iteration,
+            "level": level,
+            "parameters": error.parameters,
+            "reason": error.reason,
+            "error": str(error),
+            "runtime": runtime,
+        }
+        self.failed_evaluations.append(record)
+        self.recent_failures = self.recent_failures + [record]
         self.consecutive_failures += 1
 
         if (
@@ -138,6 +145,7 @@ class FailureTracker:
                 ),
                 error.parameters,
                 n_failures=self.consecutive_failures,
+                failed_evaluations=list(self.recent_failures),
             ) from error
 
         return FailedLink.from_error(error, -float("inf") if prior is None else prior)

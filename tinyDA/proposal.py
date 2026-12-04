@@ -23,6 +23,16 @@ class Proposal(GlobalRNGState):
     Only used for inheritance.
     """
 
+    # the state of proposals is part of the chain snapshots, see
+    # tinyDA.snapshot. arrays that a proposal changes in place must be
+    # listed in _snapshot_copy.
+    _snapshot_recurse = True
+    _snapshot_copy = ()
+
+    # the attributes that make up the adaptive state of the proposal, see
+    # get_adaptive_state().
+    _adaptive_attributes = ()
+
     is_symmetric = False
 
     def __init__(self):
@@ -42,6 +52,23 @@ class Proposal(GlobalRNGState):
 
     def get_q(self, x_link, y_link):
         pass
+
+    def get_adaptive_state(self):
+        """Returns a copy of the adaptive state of the proposal, i.e. the
+        values that change while sampling (e.g. the scaling, the covariance
+        and the adaptation counters), for inspection.
+
+        Returns
+        ----------
+        dict
+            The adaptive state. Empty for proposals that do not adapt.
+        """
+
+        return {
+            name: deepcopy(getattr(self, name))
+            for name in self._adaptive_attributes
+            if hasattr(self, name)
+        }
 
 
 class SharedArchiveProposal(Proposal):
@@ -167,6 +194,8 @@ class GaussianRandomWalk(Proposal):
         Computes the acceptance probability given a proposal link and the
         previous link.
     """
+
+    _adaptive_attributes = ("scaling", "t", "k", "C")
 
     is_symmetric = True
     alpha_star = 0.24
@@ -502,6 +531,16 @@ class AdaptiveMetropolis(GaussianRandomWalk):
             epsilon=self.epsilon,
         )
 
+    def get_adaptive_state(self):
+        state = super().get_adaptive_state()
+        if hasattr(self, "AM_recursor"):
+            state["AM_recursor"] = {
+                "mu": self.AM_recursor.mu.copy(),
+                "sigma": self.AM_recursor.sigma.copy(),
+                "t": self.AM_recursor.t,
+            }
+        return state
+
     def adapt(self, **kwargs):
         super().adapt(**kwargs)
 
@@ -551,6 +590,15 @@ class OperatorWeightedCrankNicolson(CrankNicolson):
         Computes the acceptance probability given a proposal link and the
         previous link.
     """
+
+    _adaptive_attributes = (
+        "scaling",
+        "t",
+        "k",
+        "C",
+        "state_operator",
+        "noise_operator",
+    )
 
     def __init__(self, B, scaling=1.0, adaptive=False, gamma=1.01, period=100):
         """
@@ -662,6 +710,21 @@ class DREAMZ(GaussianRandomWalk):
         Computes the acceptance probability given a proposal link and the
         previous link.
     """
+
+    _adaptive_attributes = (
+        "scaling",
+        "t",
+        "k",
+        "Z",
+        "M",
+        "LCR",
+        "DeltaCR",
+        "pCR",
+        "mCR",
+    )
+
+    # these arrays are changed in place by adapt().
+    _snapshot_copy = ("LCR", "DeltaCR")
 
     def __init__(
         self,
@@ -900,6 +963,8 @@ class MALA(GaussianRandomWalk):
         previous link.
     """
 
+    _adaptive_attributes = ("scaling", "t", "k")
+
     is_symmetric = False
     alpha_star = 0.57
 
@@ -1056,6 +1121,8 @@ class KernelMALA(MALA):
         previous link.
     """
 
+    _adaptive_attributes = ("scaling", "t", "k", "Z", "kernel")
+
     def __init__(
         self,
         kernel=None,
@@ -1099,6 +1166,10 @@ class KernelMALA(MALA):
         self.t0 = t0
 
         super().__init__(scaling, adaptive, gamma, period)
+
+        # the kernel is refitted every period iterations, also if the
+        # global scaling is not adaptive.
+        self.period = period
 
     def setup_proposal(self, **kwargs):
         self.posterior = kwargs["posterior"]
@@ -1173,6 +1244,8 @@ class PoissonPointProposal(GaussianRandomWalk):
     perturb(x)
         Randomly perturb a single attribute of a point in the current state.
     """
+
+    _adaptive_attributes = ()
 
     def __init__(
         self,
@@ -1711,6 +1784,20 @@ class MLDA(Proposal):
 
     def _get_fixed_proposal_index(self, subchain_length):
         return -1
+
+    def get_adaptive_state(self):
+        """Returns a copy of the adaptive state: that of the next-coarser
+        level (and, on the coarsest level, of the proposal), and the
+        moments of this level's bias, if an adaptive error model is used."""
+
+        state = {"proposal": self.proposal.get_adaptive_state()}
+        if hasattr(self, "bias"):
+            state["bias"] = {
+                "mu": np.array(self.bias.get_mu()).copy(),
+                "sigma": np.array(self.bias.get_sigma()).copy(),
+                "t": self.bias.t,
+            }
+        return state
 
 
 class DREAM(DREAMZ, SharedArchiveProposal):

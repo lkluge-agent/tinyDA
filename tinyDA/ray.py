@@ -359,6 +359,10 @@ class MultipleTry(Proposal):
         # this method is not adaptive in its own, but its kernel might be.
         self.kernel.adapt(**kwargs)
 
+    def get_adaptive_state(self):
+        # the adaptive state is that of the kernel.
+        return {"kernel": self.kernel.get_adaptive_state()}
+
     def make_proposal(self, link):
         # create proposals. this is fast so no paralellised.
         proposals = [self.kernel.make_proposal(link) for i in range(self.k)]

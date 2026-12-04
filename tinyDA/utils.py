@@ -38,6 +38,9 @@ class RecursiveSampleMoments:
         Update the sample moments with an input array x.
     """
 
+    # the sample moments are part of the chain snapshots, see tinyDA.snapshot.
+    _snapshot_recurse = True
+
     def __init__(self, mu0, sigma0, t=1, sd=1, epsilon=0):
         """
         Parameters

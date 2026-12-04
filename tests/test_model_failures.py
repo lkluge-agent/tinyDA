@@ -541,9 +541,13 @@ def test_three_failures_in_a_row_stop_the_chain():
     assert excinfo.value.n_failures == 3
     assert isinstance(excinfo.value, ModelEvaluationError)
     assert isinstance(excinfo.value.__cause__, ModelEvaluationError)
-    assert len(chain.failed_evaluations) == 3
-    # the chain stopped after iteration 5, the iteration of the third failure.
+    # the error keeps the records of the three failures in a row.
+    assert [f["iteration"] for f in excinfo.value.failed_evaluations] == [4, 5, 6]
+    # the chain was rolled back to the end of iteration 5, before the third
+    # failure, so only the first two are recorded in the chain.
     assert len(chain.chain) == 6
+    assert [f["iteration"] for f in chain.failed_evaluations] == [4, 5]
+    assert chain.failed and chain.failure is excinfo.value
 
 
 def test_ordinary_rejections_do_not_count():
@@ -576,12 +580,16 @@ def test_failures_on_different_levels_add_up():
 
     # iteration 1: coarse call 2 works, fine call 2 fails (1 in a row).
     # iteration 2: coarse call 3 fails (2 in a row), so the chain stops.
-    with pytest.raises(ConsecutiveFailuresError):
+    with pytest.raises(ConsecutiveFailuresError) as excinfo:
         chain.sample(50, progressbar=False)
 
-    assert [f["level"] for f in chain.failed_evaluations] == [1, 0]
-    assert [f["iteration"] for f in chain.failed_evaluations] == [1, 2]
-    assert chain.failures.consecutive_failures == 2
+    streak = excinfo.value.failed_evaluations
+    assert [f["level"] for f in streak] == [1, 0]
+    assert [f["iteration"] for f in streak] == [1, 2]
+
+    # rolled back to the end of iteration 1.
+    assert [f["level"] for f in chain.failed_evaluations] == [1]
+    assert chain.failures.consecutive_failures == 1
 
 
 def test_max_consecutive_failures_none_disables_the_limit():
@@ -599,11 +607,14 @@ def test_consecutive_failures_across_mlda_levels_stop_the_chain():
     models = [FailingModel(fail_on_calls=every_nth_call(1, start=2)) for i in range(3)]
     chain = build_chain("MLDA", models)
 
-    with pytest.raises(ConsecutiveFailuresError):
+    with pytest.raises(ConsecutiveFailuresError) as excinfo:
         chain.sample(20, progressbar=False)
 
-    # the coarsest level fails first, three times in a row.
-    assert [f["level"] for f in chain.failed_evaluations] == [0, 0, 0]
+    # the coarsest level fails first, three times in a row, in the first
+    # iteration, which is rolled back.
+    assert [f["level"] for f in excinfo.value.failed_evaluations] == [0, 0, 0]
+    assert chain.failed_evaluations == []
+    assert len(chain.chain) == 1
 
 
 # ----- raise mode

@@ -798,9 +798,28 @@ For each case, check that:
    * Also seeded from the stream now: DREAMZ's Latin hypercube archive (it used
      fresh OS entropy) and `PoissonPointProposal.shuffle` (it used Python's
      `random`).
-4. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the
-   proposal state helpers (`get_adaptive_state`, pickling hooks), with tests B
-   and J.
+4. **Done.** Rollback of unfinished iterations for `Chain`, `DAChain`,
+   `MLDA`/`MLDAChain`, and `get_adaptive_state()`, with tests B and J
+   (`tests/test_rollback.py`). Notes:
+   * The loop body of each chain is now `_iterate()`. `sample()` runs each
+     iteration through `_run_iteration()`, which takes a `Snapshot`
+     (`tinyDA/snapshot.py`) first and restores it if the iteration raises
+     anything (`BaseException`, so `KeyboardInterrupt` too). The error is kept in
+     `chain.failure`; `chain.failed` tells if the last `sample()` call stopped.
+   * The snapshot is cheap: shallow copies of the `__dict__` of the chain and of
+     the stateful objects below it (classes with `_snapshot_recurse = True`, and
+     likelihoods with `set_bias()`), plus each list's length and last element,
+     plus the global generator's state. Arrays changed in place are listed in
+     `_snapshot_copy` (only DREAMZ's `LCR` and `DeltaCR`). The pickling hooks
+     move to step 5, where they are needed.
+   * Proposals list their adaptive state in `_adaptive_attributes`;
+     `get_adaptive_state()` returns a deep copy (AM adds its recursor, MLDA
+     nests the next-coarser level and its bias, `MultipleTry` its kernel).
+   * Rolling back removes the failure records of the unfinished iteration from
+     the chain. `ConsecutiveFailuresError.failed_evaluations` keeps the records
+     of the streak, so they are not lost.
+   * Fixed: `KernelMALA` without adaptation crashed because `period` was only
+     set when adaptive.
 5. `checkpoint.py` save/load and pickling hooks, with tests C.
 6. `resume()` for sequential MH/DA/MLDA, and `checkpoint_interval`, with tests D
    and E.

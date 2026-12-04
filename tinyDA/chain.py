@@ -10,6 +10,7 @@ from .utils import *
 from .exceptions import ModelEvaluationError
 from .failures import FailureTracker, create_initial_links
 from .rng import init_with_chain_rng, with_chain_rng
+from .snapshot import Snapshot
 
 
 class Chain:
@@ -119,6 +120,13 @@ class Chain:
     def failed_evaluations(self):
         return self.failures.failed_evaluations
 
+    @property
+    def failed(self):
+        """Whether the last call to sample() stopped early. The chain was
+        then rolled back to its last complete iteration, and the error is
+        in the attribute failure."""
+        return getattr(self, "failure", None) is not None
+
     @with_chain_rng
     def sample(self, iterations, progressbar=True):
         """
@@ -136,53 +144,63 @@ class Chain:
         else:
             pbar = range(iterations)
 
+        # the chain has not failed (yet) in this call.
+        self.failure = None
+
         # start the iteration
-        for i in pbar:
+        try:
+            for i in pbar:
+                if progressbar:
+                    pbar.set_description(
+                        "Running chain, \u03b1 = %0.2f" % np.mean(self.accepted[-100:])
+                        + _failure_description(self.failures)
+                    )
+
+                # run one iteration, which is rolled back if it does not finish.
+                _run_iteration(self)
+        finally:
+            # close the progressbar if it was initialised.
             if progressbar:
-                pbar.set_description(
-                    "Running chain, \u03b1 = %0.2f" % np.mean(self.accepted[-100:])
-                    + _failure_description(self.failures)
-                )
+                pbar.close()
 
-            self.failures.iteration = len(self.chain)
-            start_time = time.perf_counter()
-            try:
-                # draw a new proposal, given the previous parameters.
-                proposal = self.proposal.make_proposal(self.chain[-1])
+    def _iterate(self):
+        # one iteration of the sampler, see sample().
 
-                # create a link from that proposal.
-                proposal_link = self.posterior.create_link(proposal)
+        self.failures.iteration = len(self.chain)
+        start_time = time.perf_counter()
+        try:
+            # draw a new proposal, given the previous parameters.
+            proposal = self.proposal.make_proposal(self.chain[-1])
 
-                # compute the acceptance probability, which is unique to
-                # the proposal.
-                alpha = self.proposal.get_acceptance(proposal_link, self.chain[-1])
-                self.failures.success()
+            # create a link from that proposal.
+            proposal_link = self.posterior.create_link(proposal)
 
-            # a failed model evaluation is rejected (or raised, depending on
-            # the failure handling).
-            except ModelEvaluationError as error:
-                proposal_link = self.failures.failure(error, 0, start_time=start_time)
-                alpha = 0
+            # compute the acceptance probability, which is unique to
+            # the proposal.
+            alpha = self.proposal.get_acceptance(proposal_link, self.chain[-1])
+            self.failures.success()
 
-            # perform Metropolis adjustment.
-            if np.random.random() < alpha:
-                self.chain.append(proposal_link)
-                self.accepted.append(True)
-            else:
-                self.chain.append(self.chain[-1])
-                self.accepted.append(False)
+        # a failed model evaluation is rejected (or raised, depending on
+        # the failure handling).
+        except ModelEvaluationError as error:
+            proposal_link = self.failures.failure(error, 0, start_time=start_time)
+            alpha = 0
 
-            # adapt the proposal. if the proposal is set to non-adaptive,
-            # this has no effect.
-            self.proposal.adapt(
-                parameters=self.chain[-1].parameters,
-                parameters_previous=self.chain[-2].parameters,
-                accepted=self.accepted,
-            )
+        # perform Metropolis adjustment.
+        if np.random.random() < alpha:
+            self.chain.append(proposal_link)
+            self.accepted.append(True)
+        else:
+            self.chain.append(self.chain[-1])
+            self.accepted.append(False)
 
-        # close the progressbar if it was initialised.
-        if progressbar:
-            pbar.close()
+        # adapt the proposal. if the proposal is set to non-adaptive,
+        # this has no effect.
+        self.proposal.adapt(
+            parameters=self.chain[-1].parameters,
+            parameters_previous=self.chain[-2].parameters,
+            accepted=self.accepted,
+        )
 
 
 class DAChain:
@@ -437,89 +455,99 @@ class DAChain:
         else:
             pbar = range(iterations)
 
+        # the chain has not failed (yet) in this call.
+        self.failure = None
+
         # start the iteration
-        for i in pbar:
-            if progressbar:
-                pbar.set_description(
-                    "Running chain, \u03b1_c = {0:.3f}, \u03b1_f = {1:.2f}".format(
-                        np.mean(
-                            self.accepted_coarse[-int(100 * self.subchain_length) :]
-                        ),
-                        np.mean(self.accepted_fine[-100:]),
+        try:
+            for i in pbar:
+                if progressbar:
+                    pbar.set_description(
+                        "Running chain, \u03b1_c = {0:.3f}, \u03b1_f = {1:.2f}".format(
+                            np.mean(
+                                self.accepted_coarse[-int(100 * self.subchain_length) :]
+                            ),
+                            np.mean(self.accepted_fine[-100:]),
+                        )
+                        + _failure_description(self.failures)
                     )
-                    + _failure_description(self.failures)
+
+                # run one iteration, which is rolled back if it does not finish.
+                _run_iteration(self)
+        finally:
+            # close the progressbar if it was initialised.
+            if progressbar:
+                pbar.close()
+
+    def _iterate(self):
+        # one iteration of the sampler, see sample().
+
+        self.failures.iteration = len(self.chain_fine)
+
+        # run the coarse chain.
+        self._sample_coarse()
+
+        # pick the coarse link to promote, and the link the subchain started from.
+        proposal_index = self._get_proposal_index()
+        promoted_link = self.chain_coarse[proposal_index]
+        start_link = self.chain_coarse[-(self.subchain_length + 1)]
+
+        self.promoted_coarse.append(promoted_link) # append promoted sample, wether accepted or not
+        self.subchain_lengths.append(proposal_index + self.subchain_length + 1)
+
+        # if the promoted link is still the starting link, nothing was accepted
+        # before the promoted step, so repeat the previous sample.
+        if promoted_link is start_link:
+            self.chain_fine.append(self.chain_fine[-1])
+            self.accepted_fine.append(False)
+            self.chain_coarse.append(start_link)
+            self.accepted_coarse.append(False)
+            self.is_coarse.append(False)
+
+        else: # the promoted link has a different state than the last fine sample
+            start_time = time.perf_counter()
+            try:
+                proposal_link_fine = self.posterior_fine.create_link(
+                    promoted_link.parameters
                 )
 
-            self.failures.iteration = len(self.chain_fine)
+                # compute the delayed acceptance probability.
+                if self.adaptive_error_model == "state-dependent":
+                    alpha_2 = self._get_state_dependent_acceptance(
+                        proposal_link_fine
+                    )
+                else:
+                    alpha_2 = self._get_state_independent_acceptance(
+                        proposal_link_fine
+                    )
+                self.failures.success()
 
-            # run the coarse chain.
-            self._sample_coarse()
+            # a failed fine model evaluation is rejected (or raised,
+            # depending on the failure handling).
+            except ModelEvaluationError as error:
+                proposal_link_fine = self.failures.failure(
+                    error, 1, start_time=start_time
+                )
+                alpha_2 = 0
 
-            # pick the coarse link to promote, and the link the subchain started from.
-            proposal_index = self._get_proposal_index()
-            promoted_link = self.chain_coarse[proposal_index]
-            start_link = self.chain_coarse[-(self.subchain_length + 1)]
-
-            self.promoted_coarse.append(promoted_link) # append promoted sample, wether accepted or not
-            self.subchain_lengths.append(proposal_index + self.subchain_length + 1)
-
-            # if the promoted link is still the starting link, nothing was accepted
-            # before the promoted step, so repeat the previous sample.
-            if promoted_link is start_link:
+            # Perform Metropolis adjustment, and update the coarse chain
+            # to restart from the previous accepted fine link.
+            if np.random.random() < alpha_2:
+                self.chain_fine.append(proposal_link_fine)
+                self.accepted_fine.append(True)
+                self.chain_coarse.append(promoted_link)
+                self.accepted_coarse.append(True)
+                self.is_coarse.append(False)
+            else:
                 self.chain_fine.append(self.chain_fine[-1])
                 self.accepted_fine.append(False)
                 self.chain_coarse.append(start_link)
                 self.accepted_coarse.append(False)
                 self.is_coarse.append(False)
 
-            else: # the promoted link has a different state than the last fine sample
-                start_time = time.perf_counter()
-                try:
-                    proposal_link_fine = self.posterior_fine.create_link(
-                        promoted_link.parameters
-                    )
-
-                    # compute the delayed acceptance probability.
-                    if self.adaptive_error_model == "state-dependent":
-                        alpha_2 = self._get_state_dependent_acceptance(
-                            proposal_link_fine
-                        )
-                    else:
-                        alpha_2 = self._get_state_independent_acceptance(
-                            proposal_link_fine
-                        )
-                    self.failures.success()
-
-                # a failed fine model evaluation is rejected (or raised,
-                # depending on the failure handling).
-                except ModelEvaluationError as error:
-                    proposal_link_fine = self.failures.failure(
-                        error, 1, start_time=start_time
-                    )
-                    alpha_2 = 0
-
-                # Perform Metropolis adjustment, and update the coarse chain
-                # to restart from the previous accepted fine link.
-                if np.random.random() < alpha_2:
-                    self.chain_fine.append(proposal_link_fine)
-                    self.accepted_fine.append(True)
-                    self.chain_coarse.append(promoted_link)
-                    self.accepted_coarse.append(True)
-                    self.is_coarse.append(False)
-                else:
-                    self.chain_fine.append(self.chain_fine[-1])
-                    self.accepted_fine.append(False)
-                    self.chain_coarse.append(start_link)
-                    self.accepted_coarse.append(False)
-                    self.is_coarse.append(False)
-
-            # update the adaptive error model.
-            if self.adaptive_error_model is not None:
-                self._update_error_model()
-
-        # close the progressbar if it was initialised.
-        if progressbar:
-            pbar.close()
+        # update the adaptive error model.
+        if self.adaptive_error_model is not None:
+            self._update_error_model()
 
     def _sample_coarse(self):
         # remove everything except the latest coarse link, if the coarse
@@ -573,6 +601,13 @@ class DAChain:
     @property
     def failed_evaluations(self):
         return self.failures.failed_evaluations
+
+    @property
+    def failed(self):
+        """Whether the last call to sample() stopped early. The chain was
+        then rolled back to its last complete iteration, and the error is
+        in the attribute failure."""
+        return getattr(self, "failure", None) is not None
 
     def _get_state_dependent_acceptance(self, proposal_link_fine):
         # compute the bias at the proposal.
@@ -875,6 +910,13 @@ class MLDAChain:
     def failed_evaluations(self):
         return self.failures.failed_evaluations
 
+    @property
+    def failed(self):
+        """Whether the last call to sample() stopped early. The chain was
+        then rolled back to its last complete iteration, and the error is
+        in the attribute failure."""
+        return getattr(self, "failure", None) is not None
+
     @with_chain_rng
     def sample(self, iterations, progressbar=True):
         """
@@ -892,100 +934,110 @@ class MLDAChain:
         else:
             pbar = range(iterations)
 
+        # the chain has not failed (yet) in this call.
+        self.failure = None
+
         # start the iteration
-        for i in pbar:
+        try:
+            for i in pbar:
+                if progressbar:
+                    pbar.set_description(
+                        "Running chain, \u03b1 = %0.2f" % np.mean(self.accepted[-100:])
+                        + _failure_description(self.failures)
+                    )
+
+                # run one iteration, which is rolled back if it does not finish.
+                _run_iteration(self)
+        finally:
+            # close the progressbar if it was initialised.
             if progressbar:
-                pbar.set_description(
-                    "Running chain, \u03b1 = %0.2f" % np.mean(self.accepted[-100:])
-                    + _failure_description(self.failures)
+                pbar.close()
+
+    def _iterate(self):
+        # one iteration of the sampler, see sample().
+
+        self.failures.iteration = len(self.chain)
+
+        # remove everything except the latest coarse link, if the coarse
+        # chain shouldn't be stored.
+        if not self.store_coarse_chain:
+            self.proposal._reset_chain()
+
+        # draw a new proposal, given the previous parameters.
+        self.proposal.make_proposal(self.subchain_length)
+
+        promoted_link = self.proposal.promoted[-1]
+        start_link = self.proposal.chain[-(self.subchain_length + 1)]
+
+        # if nothing was accepted before the promoted step, repeat the previous sample.
+        if promoted_link is start_link:
+            self.chain.append(self.chain[-1])
+            self.accepted.append(False)
+
+        else:
+            start_time = time.perf_counter()
+            try:
+                # create a link from the promoted parameters.
+                proposal_link = self.posterior.create_link(
+                    promoted_link.parameters
                 )
 
-            self.failures.iteration = len(self.chain)
+                # compute the MLDA acceptance probability, using the promoted
+                # link (not the last link of the subchain) as the coarse proposal.
+                alpha = self.proposal.get_acceptance(
+                    proposal_link,
+                    self.chain[-1],
+                    promoted_link,
+                    start_link,
+                )
+                self.failures.success()
 
-            # remove everything except the latest coarse link, if the coarse
-            # chain shouldn't be stored.
-            if not self.store_coarse_chain:
-                self.proposal._reset_chain()
+            # a failed model evaluation is rejected (or raised, depending
+            # on the failure handling).
+            except ModelEvaluationError as error:
+                proposal_link = self.failures.failure(
+                    error, self.level, start_time=start_time
+                )
+                alpha = 0
 
-            # draw a new proposal, given the previous parameters.
-            self.proposal.make_proposal(self.subchain_length)
-
-            promoted_link = self.proposal.promoted[-1]
-            start_link = self.proposal.chain[-(self.subchain_length + 1)]
-
-            # if nothing was accepted before the promoted step, repeat the previous sample.
-            if promoted_link is start_link:
+            # perform Metropolis adjustment.
+            if np.random.random() < alpha:
+                self.chain.append(proposal_link)
+                self.accepted.append(True)
+            else:
                 self.chain.append(self.chain[-1])
                 self.accepted.append(False)
 
-            else:
-                start_time = time.perf_counter()
-                try:
-                    # create a link from the promoted parameters.
-                    proposal_link = self.posterior.create_link(
-                        promoted_link.parameters
-                    )
+        # make sure the next-coarser level is aligned.
+        self.proposal.align_chain(self.chain[-1].parameters, self.accepted[-1])
 
-                    # compute the MLDA acceptance probability, using the promoted
-                    # link (not the last link of the subchain) as the coarse proposal.
-                    alpha = self.proposal.get_acceptance(
-                        proposal_link,
-                        self.chain[-1],
-                        promoted_link,
-                        start_link,
-                    )
-                    self.failures.success()
-
-                # a failed model evaluation is rejected (or raised, depending
-                # on the failure handling).
-                except ModelEvaluationError as error:
-                    proposal_link = self.failures.failure(
-                        error, self.level, start_time=start_time
-                    )
-                    alpha = 0
-
-                # perform Metropolis adjustment.
-                if np.random.random() < alpha:
-                    self.chain.append(proposal_link)
-                    self.accepted.append(True)
-                else:
-                    self.chain.append(self.chain[-1])
-                    self.accepted.append(False)
-
-            # make sure the next-coarser level is aligned.
-            self.proposal.align_chain(self.chain[-1].parameters, self.accepted[-1])
-
-            # apply the adaptive error model.
-            if self.adaptive_error_model is not None:
-                # compute the difference between coarse and fine level.
-                if self.accepted[-1]:
-                    self.model_diff = (
-                        self.chain[-1].model_output
-                        - self.proposal.chain[-1].model_output
-                    )
-
-                # update the state-independent adaptive error model.
-                if self.adaptive_error_model == "state-independent":
-                    # for the state-independent error model, the bias is
-                    # RecursiveSampleMoments, and the corrector is the mean
-                    # of all sampled differences.
-                    self.bias.update(self.model_diff)
-                    self.proposal.posterior.likelihood.set_bias(
-                        self.bias.get_mu(), self.bias.get_sigma()
-                    )
-
-                # state-dependent error model has not been implemented.
-                elif self.adaptive_error_model == "state-dependent":
-                    pass
-
-                # update the latest coarser link with the adaptive error model.
-                self.proposal.chain[-1] = self.proposal.posterior.update_link(
-                    self.proposal.chain[-1]
+        # apply the adaptive error model.
+        if self.adaptive_error_model is not None:
+            # compute the difference between coarse and fine level.
+            if self.accepted[-1]:
+                self.model_diff = (
+                    self.chain[-1].model_output
+                    - self.proposal.chain[-1].model_output
                 )
 
-        # close the progressbar if it was initialised.
-        if progressbar:
-            pbar.close()
+            # update the state-independent adaptive error model.
+            if self.adaptive_error_model == "state-independent":
+                # for the state-independent error model, the bias is
+                # RecursiveSampleMoments, and the corrector is the mean
+                # of all sampled differences.
+                self.bias.update(self.model_diff)
+                self.proposal.posterior.likelihood.set_bias(
+                    self.bias.get_mu(), self.bias.get_sigma()
+                )
+
+            # state-dependent error model has not been implemented.
+            elif self.adaptive_error_model == "state-dependent":
+                pass
+
+            # update the latest coarser link with the adaptive error model.
+            self.proposal.chain[-1] = self.proposal.posterior.update_link(
+                self.proposal.chain[-1]
+            )
 
 
 def _failure_description(failures):
@@ -993,3 +1045,18 @@ def _failure_description(failures):
     if failures.n_failed == 0:
         return ""
     return ", failed = {}".format(failures.n_failed)
+
+
+def _run_iteration(chain):
+    # runs one iteration of a chain. if the iteration does not finish (a
+    # model evaluation failed and could not be rejected, or the process was
+    # interrupted), the chain is rolled back to its state at the start of
+    # the iteration, i.e. after its last complete iteration, and the error
+    # is passed on.
+    snapshot = Snapshot(chain)
+    try:
+        chain._iterate()
+    except BaseException as error:
+        snapshot.restore()
+        chain.failure = error
+        raise

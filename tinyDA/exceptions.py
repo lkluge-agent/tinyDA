@@ -89,15 +89,34 @@ class ConsecutiveFailuresError(ModelEvaluationError):
         Always 'consecutive_failures'.
     n_failures : int
         The number of failed evaluations in a row.
+    failed_evaluations : list
+        The records of the failed evaluations in a row (see
+        tinyDA.failures.FailureTracker). The chain is rolled back to its
+        last complete iteration, which removes the records of the failures
+        in the unfinished iteration from the chain, so they are kept here.
     """
 
-    def __init__(self, message, parameters=None, reason="consecutive_failures", n_failures=0):
+    def __init__(
+        self,
+        message,
+        parameters=None,
+        reason="consecutive_failures",
+        n_failures=0,
+        failed_evaluations=None,
+    ):
         super().__init__(message, parameters, reason)
         self.n_failures = n_failures
+        self.failed_evaluations = failed_evaluations or []
 
     def __reduce__(self):
         return (
             self.__class__,
-            (self.message, self.parameters, self.reason, self.n_failures),
+            (
+                self.message,
+                self.parameters,
+                self.reason,
+                self.n_failures,
+                self.failed_evaluations,
+            ),
             {"__cause__": self.__cause__} if self.__cause__ is not None else None,
         )
