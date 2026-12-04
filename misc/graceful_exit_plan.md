@@ -758,9 +758,28 @@ For each case, check that:
    (`tests/test_model_failures.py`, fixtures in `tests/failing_models.py`).
    Until step 2 lands, a NaN likelihood during sampling raises instead of being
    rejected silently.
-2. Reject mode in all chain loops, `failed_evaluations`, `max_consecutive_failures`,
-   initial-point redraw, with tests G. This alone already makes the astrophysics
-   runs survive crashed model runs.
+2. **Done.** Reject mode in all chain loops, `failed_evaluations`,
+   `max_consecutive_failures`, initial-point redraw, with tests G. This alone
+   already makes the astrophysics runs survive crashed model runs. Notes:
+   * The handling lives in `tinyDA/failures.py` (`FailureTracker`, one per chain,
+     shared by all MLDA levels). Chains, `sample()` and the parallel chains take
+     `on_model_failure` (`"reject"`/`"raise"`), `max_consecutive_failures` and
+     `max_initial_draws`.
+   * Until checkpointing exists (steps 5 and 6), hitting
+     `max_consecutive_failures` raises `ConsecutiveFailuresError` (a
+     `ModelEvaluationError`). The DA/MLDA lists can be left mid-iteration then;
+     step 4's rollback fixes that.
+   * Failures in the adaptive error model's `update_link` of the *current* state
+     cannot be rejected, because no proposal is involved, so they are raised.
+   * `MultipleTry`: a failed candidate gets weight -inf inside `RemotePosterior`.
+     Only the chain's own evaluation of the chosen candidate counts as a
+     failure, so candidate failures are not in `failed_evaluations`.
+   * Result dicts get one extra key, `"failed_evaluations"`
+     (`{chain index: [records]}`), so test 22 must allow it.
+   * `sample()` no longer draws the initial points itself. Each chain draws
+     its own, so that it can draw again.
+   * `tests/conftest.py` puts `tests/` on `PYTHONPATH` so that Ray workers can
+     import the test models.
 3. Seeding per chain (`rng.py`, `seed`), with tests I. This comes first so that
    the rollback and the checkpoints can be built on each chain's own random state.
 4. `_snapshot`/`_rollback` for `Chain`, `DAChain`, `MLDA`/`MLDAChain`, and the

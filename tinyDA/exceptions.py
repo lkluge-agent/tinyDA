@@ -72,3 +72,32 @@ class SamplingInterrupted(Exception):
 
     def __str__(self):
         return self.message
+
+
+class ConsecutiveFailuresError(ModelEvaluationError):
+    """Raised when too many model evaluations in a row have failed. This
+    usually means that the model or the computing environment is broken,
+    rather than that the proposed parameters are bad.
+
+    Attributes
+    ----------
+    message : str
+        A description of the failure.
+    parameters : numpy.ndarray or None
+        The parameters of the last failed evaluation.
+    reason : str
+        Always 'consecutive_failures'.
+    n_failures : int
+        The number of failed evaluations in a row.
+    """
+
+    def __init__(self, message, parameters=None, reason="consecutive_failures", n_failures=0):
+        super().__init__(message, parameters, reason)
+        self.n_failures = n_failures
+
+    def __reduce__(self):
+        return (
+            self.__class__,
+            (self.message, self.parameters, self.reason, self.n_failures),
+            {"__cause__": self.__cause__} if self.__cause__ is not None else None,
+        )

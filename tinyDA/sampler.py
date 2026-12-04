@@ -8,6 +8,7 @@ import scipy.stats as stats
 from .chain import *
 from .proposal import *
 from .distributions import *
+from .failures import ON_MODEL_FAILURE_OPTIONS
 
 # check if ray is available and set a flag.
 try:
@@ -31,6 +32,9 @@ def sample(
     force_sequential=False,
     force_progress_bar=False,
     subsampling_rate=None,
+    on_model_failure="reject",
+    max_consecutive_failures=3,
+    max_initial_draws=10,
 ):
     """Returns MCMC samples given a tinyDA.Posterior and a tinyDA.Proposal.
     This function takes as input a tinyDA.Posterior instance, or a list of
@@ -98,6 +102,31 @@ def sample(
         Whether to force printing of progress bar for parallel sampling.
         This will result in "messy" progress bar output, unless Ray is
         patched.
+    subsampling_rate : int, optional
+        Deprecated, use subchain_length.
+    on_model_failure : str, optional
+        What to do when a model or likelihood evaluation fails, i.e. when
+        the model raises an exception or returns None, or when the
+        likelihood raises an exception or is NaN. 'reject' (default)
+        treats the proposal as extremely unlikely (posterior -inf), so it
+        is rejected, and records it in the 'failed_evaluations' of the
+        output. 'raise' stops sampling with tinyDA.ModelEvaluationError.
+        Note that rejecting failures samples the posterior restricted to
+        where the model works. If the failure probability depends on the
+        parameters, the result is biased away from where failures are
+        likely; check 'failed_evaluations'.
+    max_consecutive_failures : int or None, optional
+        With on_model_failure='reject', how many model evaluations of a
+        chain may fail in a row, on any level, before sampling stops with
+        tinyDA.ConsecutiveFailuresError. This usually means that the model
+        or the computing environment is broken. Ordinary rejections do not
+        count, and any successful evaluation resets the count. Default is
+        3. None means there is no limit.
+    max_initial_draws : int, optional
+        With on_model_failure='reject' and no initial_parameters, how many
+        initial points to draw from the prior for each chain until the
+        model evaluations work. Default is 10. Initial parameters given by
+        the user are never replaced.
 
     Returns
     ----------
@@ -109,8 +138,25 @@ def sample(
         'chain_1' ... 'chain_n' containing the MCMC samples from each
         independent chain in the form of tinyDA.Link instances. This dict
         can be used as input for tinyDA.to_inference_data() to yield an
-        arviz.InferenceData object.
+        arviz.InferenceData object. The key 'failed_evaluations' holds a
+        dict with a list of the failed model evaluations of each chain
+        (key: chain index); see tinyDA.failures.FailureTracker.
     """
+
+    if on_model_failure not in ON_MODEL_FAILURE_OPTIONS:
+        raise ValueError(
+            "on_model_failure must be one of {}, not {!r}.".format(
+                ON_MODEL_FAILURE_OPTIONS, on_model_failure
+            )
+        )
+    if max_consecutive_failures is not None and max_consecutive_failures < 1:
+        raise ValueError("max_consecutive_failures must be at least 1, or None.")
+
+    failure_options = {
+        "on_model_failure": on_model_failure,
+        "max_consecutive_failures": max_consecutive_failures,
+        "max_initial_draws": max_initial_draws,
+    }
 
     if subsampling_rate is not None:
         warnings.warn(
@@ -210,10 +256,15 @@ def sample(
         else:
             raise TypeError("Initial paramaters must be list, numpy array or None")
     else:
-        initial_parameters = [posteriors[0].prior.rvs() for i in range(n_chains)]
+        # the chains draw their own initial parameters from the prior, so
+        # that they can draw again if the model evaluation fails there.
+        initial_parameters = [None] * n_chains
 
     # check if the prior.logpdf() outputs a float
-    if not isinstance(posteriors[0].prior.logpdf(initial_parameters[0]), float):
+    test_parameters = initial_parameters[0]
+    if test_parameters is None:
+        test_parameters = posteriors[0].prior.rvs()
+    if not isinstance(posteriors[0].prior.logpdf(test_parameters), float):
         raise TypeError(
             "Prior logpdf method must output a float."
         )
@@ -224,7 +275,12 @@ def sample(
         # sequential sampling.
         if not ray_is_available or n_chains == 1 or force_sequential:
             samples = _sample_sequential(
-                posteriors, proposal, iterations, n_chains, initial_parameters,
+                posteriors,
+                proposal,
+                iterations,
+                n_chains,
+                initial_parameters,
+                failure_options,
             )
         # parallel sampling.
         else:
@@ -235,6 +291,7 @@ def sample(
                 n_chains,
                 initial_parameters,
                 force_progress_bar,
+                failure_options,
             )
 
     # delayed acceptance MCMC.
@@ -251,6 +308,7 @@ def sample(
                 randomize_subchain_length,
                 adaptive_error_model,
                 store_coarse_chain,
+                failure_options,
             )
         # parallel sampling.
         else:
@@ -265,6 +323,7 @@ def sample(
                 adaptive_error_model,
                 store_coarse_chain,
                 force_progress_bar,
+                failure_options,
             )
 
     elif n_levels > 2:
@@ -285,6 +344,7 @@ def sample(
                 randomize_subchain_length,
                 adaptive_error_model,
                 store_coarse_chain,
+                failure_options,
             )
         # parallel sampling.
         else:
@@ -299,26 +359,27 @@ def sample(
                 adaptive_error_model,
                 store_coarse_chain,
                 force_progress_bar,
+                failure_options,
             )
 
     return samples
 
 
-def _sample_sequential(posteriors, proposal, iterations, n_chains, initial_parameters):
+def _sample_sequential(
+    posteriors, proposal, iterations, n_chains, initial_parameters, failure_options
+):
     """Helper function for tinyDA.sample()"""
 
     # initialise the chains and sample, sequentially.
     chains = []
     for i in range(n_chains):
         print("Sampling chain {}/{}".format(i + 1, n_chains))
-        chains.append(Chain(posteriors[0], proposal[i], initial_parameters[i]))
+        chains.append(
+            Chain(posteriors[0], proposal[i], initial_parameters[i], **failure_options)
+        )
         chains[i].sample(iterations)
 
-    info = {"sampler": "MH", "n_chains": n_chains, "iterations": iterations + 1}
-    chains = {"chain_{}".format(i): chain.chain for i, chain in enumerate(chains)}
-
-    # return the samples.
-    return {**info, **chains}
+    return _get_result_mh(chains, iterations)
 
 
 def _sample_parallel(
@@ -328,23 +389,35 @@ def _sample_parallel(
     n_chains,
     initial_parameters,
     force_progress_bar,
-
+    failure_options,
 ):
     """Helper function for tinyDA.sample()"""
 
     print("Sampling {} chains in parallel".format(n_chains))
 
     # create a parallel sampling instance and sample.
-    chains = ParallelChain(posteriors[0], proposal, n_chains, initial_parameters)
-    chains.sample(iterations, force_progress_bar)
+    parallel_chain = ParallelChain(
+        posteriors[0], proposal, n_chains, initial_parameters, **failure_options
+    )
+    parallel_chain.sample(iterations, force_progress_bar)
 
-    info = {"sampler": "MH", "n_chains": n_chains, "iterations": iterations + 1}
-    chains = {
-        "chain_{}".format(i): chain.chain for i, chain in enumerate(chains.chains)
-    }
+    return _get_result_mh(parallel_chain.chains, iterations)
+
+
+def _get_result_mh(chains, iterations):
+    info = {"sampler": "MH", "n_chains": len(chains), "iterations": iterations + 1}
+    samples = {"chain_{}".format(i): chain.chain for i, chain in enumerate(chains)}
 
     # return the samples.
-    return {**info, **chains}
+    return {**info, **samples, **_get_failed_evaluations(chains)}
+
+
+def _get_failed_evaluations(chains):
+    return {
+        "failed_evaluations": {
+            i: chain.failed_evaluations for i, chain in enumerate(chains)
+        }
+    }
 
 
 def _sample_sequential_da(
@@ -357,6 +430,7 @@ def _sample_sequential_da(
     randomize_subchain_length,
     adaptive_error_model,
     store_coarse_chain,
+    failure_options,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -374,6 +448,7 @@ def _sample_sequential_da(
                 initial_parameters[i],
                 adaptive_error_model,
                 store_coarse_chain,
+                **failure_options,
             )
         )
         chains[i].sample(iterations)
@@ -394,6 +469,7 @@ def _sample_parallel_da(
     adaptive_error_model,
     store_coarse_chain,
     force_progress_bar,
+    failure_options,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -410,6 +486,7 @@ def _sample_parallel_da(
         initial_parameters,
         adaptive_error_model,
         store_coarse_chain,
+        **failure_options,
     )
     parallel_chain.sample(iterations, force_progress_bar)
     chains = parallel_chain.chains
@@ -457,7 +534,13 @@ def _get_result_da(
     }
 
     # return eveything.
-    return {**info, **chains_coarse, **chains_fine, **chains_promoted_coarse}
+    return {
+        **info,
+        **chains_coarse,
+        **chains_fine,
+        **chains_promoted_coarse,
+        **_get_failed_evaluations(chains),
+    }
 
 
 def _sample_sequential_mlda(
@@ -470,6 +553,7 @@ def _sample_sequential_mlda(
     randomize_subchain_length,
     adaptive_error_model,
     store_coarse_chain,
+    failure_options,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -488,6 +572,7 @@ def _sample_sequential_mlda(
                 initial_parameters[i],
                 adaptive_error_model,
                 store_coarse_chain,
+                **failure_options,
             )
         )
         chains[i].sample(iterations)
@@ -510,6 +595,7 @@ def _sample_parallel_mlda(
     adaptive_error_model,
     store_coarse_chain,
     force_progress_bar,
+    failure_options,
 ):
     """Helper function for tinyDA.sample()"""
 
@@ -527,6 +613,7 @@ def _sample_parallel_mlda(
         initial_parameters,
         adaptive_error_model,
         store_coarse_chain,
+        **failure_options,
     )
     parallel_chain.sample(iterations, force_progress_bar)
     chains = parallel_chain.chains
@@ -584,4 +671,4 @@ def _get_result_mlda(
         chains_all = {**chains_all, **chains_current, **promoted_current}
         _current = [chain.proposal for chain in _current]
 
-    return {**info, **chains_all}
+    return {**info, **chains_all, **_get_failed_evaluations(chains)}

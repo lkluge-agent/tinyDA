@@ -1,4 +1,5 @@
 # external imports
+import time
 import warnings
 import random
 from copy import deepcopy
@@ -12,6 +13,8 @@ import ray
 
 # internal imports
 from .utils import RecursiveSampleMoments, grad_log_p, grad_log_l
+from .exceptions import ModelEvaluationError
+from .failures import FailureTracker
 
 
 class Proposal:
@@ -1350,6 +1353,7 @@ class MLDA(Proposal):
         adaptive_error_model,
         store_coarse_chain,
         randomize_subchain_length,
+        failure_tracker=None,
     ):
         """
         Parameters
@@ -1374,12 +1378,21 @@ class MLDA(Proposal):
             uniform distribution [1, subchain length] at every level. This
             is needed for computing the unbiased multilevel Monte Carlo
             estimator (see Lykkegaard 2023).
+        failure_tracker : tinyDA.failures.FailureTracker, optional
+            Handles and records failed model evaluations. It is shared by all
+            levels of the chain. Default is None, which creates a new one
+            that rejects failed evaluations.
         """
 
         # internalise the current level posterior and set the level.
         self.posterior = posteriors[-1]
         self.level = len(posteriors) - 1
         self.initial_parameters = initial_parameters
+
+        # set up the handling of failed model evaluations.
+        if failure_tracker is None:
+            failure_tracker = FailureTracker()
+        self.failures = failure_tracker
 
         # initialise lists for the links and the acceptance and localness histories.
         self.chain = []
@@ -1430,6 +1443,7 @@ class MLDA(Proposal):
                 self.adaptive_error_model,
                 self.store_coarse_chain,
                 self.randomize_subchain_length,
+                self.failures,
             )
 
             # set the current level make_proposal method to MLDA.
@@ -1556,16 +1570,29 @@ class MLDA(Proposal):
                 self.is_local.append(True)
 
             else:
-                # create a link from the promoted parameters.
-                proposal_link = self.posterior.create_link(promoted_below.parameters)
+                start_time = time.perf_counter()
+                try:
+                    # create a link from the promoted parameters.
+                    proposal_link = self.posterior.create_link(
+                        promoted_below.parameters
+                    )
 
-                # compute the MLDA acceptance probability..
-                alpha = self.proposal.get_acceptance(
-                    proposal_link,
-                    self.chain[-1],
-                    promoted_below,
-                    start_below,
-                )
+                    # compute the MLDA acceptance probability..
+                    alpha = self.proposal.get_acceptance(
+                        proposal_link,
+                        self.chain[-1],
+                        promoted_below,
+                        start_below,
+                    )
+                    self.failures.success()
+
+                # a failed model evaluation is rejected (or raised, depending
+                # on the failure handling).
+                except ModelEvaluationError as error:
+                    proposal_link = self.failures.failure(
+                        error, self.level, start_time=start_time
+                    )
+                    alpha = 0
 
                 # perform Metropolis adjustment.
                 if np.random.random() < alpha:
@@ -1621,14 +1648,25 @@ class MLDA(Proposal):
         proposal_index = self._get_proposal_index(subchain_length)
 
         for i in range(subchain_length):
-            # draw a new proposal, given the previous parameters.
-            proposal = self.proposal.make_proposal(self.chain[-1])
+            start_time = time.perf_counter()
+            try:
+                # draw a new proposal, given the previous parameters.
+                proposal = self.proposal.make_proposal(self.chain[-1])
 
-            # create a link from that proposal.
-            proposal_link = self.posterior.create_link(proposal)
+                # create a link from that proposal.
+                proposal_link = self.posterior.create_link(proposal)
 
-            # compute the acceptance probability, according to the proposal.
-            alpha = self.proposal.get_acceptance(proposal_link, self.chain[-1])
+                # compute the acceptance probability, according to the proposal.
+                alpha = self.proposal.get_acceptance(proposal_link, self.chain[-1])
+                self.failures.success()
+
+            # a failed model evaluation is rejected (or raised, depending on
+            # the failure handling).
+            except ModelEvaluationError as error:
+                proposal_link = self.failures.failure(
+                    error, self.level, start_time=start_time
+                )
+                alpha = 0
 
             # perform Metropolis adjustment.
             if np.random.random() < alpha:

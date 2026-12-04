@@ -77,3 +77,25 @@ class ConstantLikelihood:
 
     def loglike(self, x):
         return self.value
+
+
+def every_nth_call(n, start=None, stop=100000):
+    """The call numbers n, 2n, 3n, ... (from start, if given), for use as
+    fail_on_calls."""
+    return set(range(n if start is None else start, stop, n))
+
+
+class RegionMinusInfLikelihood:
+    """Wraps a likelihood and returns -inf wherever x[index] > threshold.
+    With the identity model, this rejects the same proposals as
+    RegionFailingModel, without any failed evaluations."""
+
+    def __init__(self, base, index=0, threshold=1.0):
+        self.base = base
+        self.index = index
+        self.threshold = threshold
+
+    def loglike(self, x):
+        if x[self.index] > self.threshold:
+            return -np.inf
+        return self.base.loglike(x)

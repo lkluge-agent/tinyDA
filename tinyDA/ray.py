@@ -7,6 +7,8 @@ from scipy.special import logsumexp
 
 from .chain import Chain, DAChain, MLDAChain
 from .proposal import *
+from .link import FailedLink
+from .exceptions import ModelEvaluationError
 
 
 class ParallelChain:
@@ -36,7 +38,17 @@ class ParallelChain:
         Runs the MCMC for the specified number of iterations.
     """
 
-    def __init__(self, posterior, proposal, n_chains=2, initial_parameters=None, randomize_subchain_length=False):
+    def __init__(
+        self,
+        posterior,
+        proposal,
+        n_chains=2,
+        initial_parameters=None,
+        randomize_subchain_length=False,
+        on_model_failure="reject",
+        max_consecutive_failures=3,
+        max_initial_draws=10,
+    ):
         """
         Parameters
         ----------
@@ -50,6 +62,15 @@ class ParallelChain:
         initial_parameters : list, optional
             Starting points for the MCMC samplers, default is None (random
             draws from prior).
+        on_model_failure : str, optional
+            What to do when a model evaluation fails, see tinyDA.Chain.
+            Default is 'reject'.
+        max_consecutive_failures : int or None, optional
+            How many model evaluations may fail in a row, see tinyDA.Chain.
+            Default is 3.
+        max_initial_draws : int, optional
+            How many initial points to draw from the prior, see
+            tinyDA.Chain. Default is 10.
         """
 
         # internalise the posterior and proposal.
@@ -60,7 +81,16 @@ class ParallelChain:
         self.n_chains = n_chains
 
         # set the initial parameters.
+        if initial_parameters is None:
+            initial_parameters = [None] * n_chains
         self.initial_parameters = initial_parameters
+
+        # set the handling of failed model evaluations.
+        self.failure_options = {
+            "on_model_failure": on_model_failure,
+            "max_consecutive_failures": max_consecutive_failures,
+            "max_initial_draws": max_initial_draws,
+        }
 
         # initialise Ray.
         ray.init(ignore_reinit_error=True)
@@ -68,7 +98,10 @@ class ParallelChain:
         # set up the parallel chains as Ray actors.
         self.remote_chains = [
             RemoteChain.remote(
-                self.posterior, self.proposal[i], self.initial_parameters[i]
+                self.posterior,
+                self.proposal[i],
+                self.initial_parameters[i],
+                **self.failure_options,
             )
             for i in range(self.n_chains)
         ]
@@ -103,6 +136,9 @@ class ParallelDAChain(ParallelChain):
         initial_parameters=None,
         adaptive_error_model=None,
         store_coarse_chain=True,
+        on_model_failure="reject",
+        max_consecutive_failures=3,
+        max_initial_draws=10,
     ):
         # internalise posteriors, proposal and subchain length.
         self.posterior_coarse = posterior_coarse
@@ -125,6 +161,13 @@ class ParallelDAChain(ParallelChain):
         # whether to store the coarse chain.
         self.store_coarse_chain = store_coarse_chain
 
+        # set the handling of failed model evaluations.
+        self.failure_options = {
+            "on_model_failure": on_model_failure,
+            "max_consecutive_failures": max_consecutive_failures,
+            "max_initial_draws": max_initial_draws,
+        }
+
         # initialise Ray.
         ray.init(ignore_reinit_error=True)
 
@@ -139,6 +182,7 @@ class ParallelDAChain(ParallelChain):
                 self.initial_parameters[i],
                 self.adaptive_error_model,
                 self.store_coarse_chain,
+                **self.failure_options,
             )
             for i in range(self.n_chains)
         ]
@@ -155,6 +199,9 @@ class ParallelMLDAChain(ParallelChain):
         initial_parameters=None,
         adaptive_error_model=None,
         store_coarse_chain=True,
+        on_model_failure="reject",
+        max_consecutive_failures=3,
+        max_initial_draws=10,
     ):
         # internalise posteriors, proposal and subchain length.
         self.posteriors = posteriors
@@ -176,6 +223,13 @@ class ParallelMLDAChain(ParallelChain):
         # whether to randomize the subchain length
         self.randomize_subchain_length = randomize_subchain_length
 
+        # set the handling of failed model evaluations.
+        self.failure_options = {
+            "on_model_failure": on_model_failure,
+            "max_consecutive_failures": max_consecutive_failures,
+            "max_initial_draws": max_initial_draws,
+        }
+
         # initialise Ray.
         ray.init(ignore_reinit_error=True)
 
@@ -189,6 +243,7 @@ class ParallelMLDAChain(ParallelChain):
                 self.initial_parameters[i],
                 self.adaptive_error_model,
                 self.store_coarse_chain,
+                **self.failure_options,
             )
             for i in range(self.n_chains)
         ]
@@ -365,7 +420,12 @@ class RemotePosterior:
         self.posterior = posterior
 
     def create_link(self, parameters):
-        return self.posterior.create_link(parameters)
+        # a failed evaluation gives a candidate with posterior -inf, which
+        # gets zero weight in the Multiple-Try proposal.
+        try:
+            return self.posterior.create_link(parameters)
+        except ModelEvaluationError as error:
+            return FailedLink.from_error(error)
 
 @ray.remote
 class ArchiveManager:

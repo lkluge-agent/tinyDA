@@ -1,4 +1,5 @@
 # external imports
+import time
 from itertools import compress
 import numpy as np
 from tqdm import tqdm
@@ -6,6 +7,8 @@ from tqdm import tqdm
 # internal imports
 from .proposal import *
 from .utils import *
+from .exceptions import ModelEvaluationError
+from .failures import FailureTracker, create_initial_links
 
 
 class Chain:
@@ -27,6 +30,11 @@ class Chain:
         Samples ("Links") in the MCMC chain.
     accepted : list
         List of bool, signifying whether a proposal was accepted or not.
+    failures : tinyDA.failures.FailureTracker
+        Handles and records failed model evaluations.
+    failed_evaluations : list
+        A record of the failed model evaluations, see
+        tinyDA.failures.FailureTracker.
 
     Methods
     -------
@@ -34,7 +42,15 @@ class Chain:
         Runs the MCMC for the specified number of iterations.
     """
 
-    def __init__(self, posterior, proposal, initial_parameters=None):
+    def __init__(
+        self,
+        posterior,
+        proposal,
+        initial_parameters=None,
+        on_model_failure="reject",
+        max_consecutive_failures=3,
+        max_initial_draws=10,
+    ):
         """
         Parameters
         ----------
@@ -46,11 +62,25 @@ class Chain:
         initial_parameters : numpy.ndarray, optional
             Starting point for the MCMC sampler, default is None (random draw
             from the prior).
+        on_model_failure : str, optional
+            What to do when a model evaluation fails. 'reject' (default)
+            rejects the proposal, 'raise' raises tinyDA.ModelEvaluationError.
+        max_consecutive_failures : int or None, optional
+            With on_model_failure='reject', how many model evaluations may
+            fail in a row before tinyDA.ConsecutiveFailuresError is raised.
+            Default is 3. None means there is no limit.
+        max_initial_draws : int, optional
+            With on_model_failure='reject' and no initial_parameters, how
+            many initial points to draw from the prior until the model
+            evaluation works. Default is 10.
         """
 
         # internalise the posterior and the proposal
         self.posterior = posterior
         self.proposal = proposal
+
+        # set up the handling of failed model evaluations.
+        self.failures = FailureTracker(on_model_failure, max_consecutive_failures)
 
         # initialise a list, which holds the links.
         self.chain = []
@@ -58,22 +88,28 @@ class Chain:
         # initialise a list, which holds boolean acceptance values.
         self.accepted = []
 
-        # if the initial parameters are given, use them. otherwise,
-        # draw a random sample from the prior.
-        if initial_parameters is not None:
-            self.initial_parameters = initial_parameters
-        else:
-            self.initial_parameters = self.posterior.prior.rvs()
+        # create a link with the initial parameters (this will automatically
+        # compute the model output, and the relevant probabilties). if no
+        # initial parameters are given, they are drawn from the prior.
+        self.initial_parameters, initial_link = create_initial_links(
+            self.posterior.create_link,
+            self.posterior.prior,
+            initial_parameters,
+            self.failures,
+            max_initial_draws,
+        )
 
-        # append a link with the initial parameters (this will automatically
-        # compute the model output, and the relevant probabilties.
-        self.chain.append(self.posterior.create_link(self.initial_parameters))
+        self.chain.append(initial_link)
         self.accepted.append(True)
 
         # setup the proposal
         self.proposal.setup_proposal(
             parameters=self.initial_parameters, posterior=self.posterior
         )
+
+    @property
+    def failed_evaluations(self):
+        return self.failures.failed_evaluations
 
     def sample(self, iterations, progressbar=True):
         """
@@ -96,17 +132,28 @@ class Chain:
             if progressbar:
                 pbar.set_description(
                     "Running chain, \u03b1 = %0.2f" % np.mean(self.accepted[-100:])
+                    + _failure_description(self.failures)
                 )
 
-            # draw a new proposal, given the previous parameters.
-            proposal = self.proposal.make_proposal(self.chain[-1])
+            self.failures.iteration = len(self.chain)
+            start_time = time.perf_counter()
+            try:
+                # draw a new proposal, given the previous parameters.
+                proposal = self.proposal.make_proposal(self.chain[-1])
 
-            # create a link from that proposal.
-            proposal_link = self.posterior.create_link(proposal)
+                # create a link from that proposal.
+                proposal_link = self.posterior.create_link(proposal)
 
-            # compute the acceptance probability, which is unique to
-            # the proposal.
-            alpha = self.proposal.get_acceptance(proposal_link, self.chain[-1])
+                # compute the acceptance probability, which is unique to
+                # the proposal.
+                alpha = self.proposal.get_acceptance(proposal_link, self.chain[-1])
+                self.failures.success()
+
+            # a failed model evaluation is rejected (or raised, depending on
+            # the failure handling).
+            except ModelEvaluationError as error:
+                proposal_link = self.failures.failure(error, 0, start_time=start_time)
+                alpha = 0
 
             # perform Metropolis adjustment.
             if np.random.random() < alpha:
@@ -175,6 +222,12 @@ class DAChain:
     bias : tinaDA.RecursiveSampleMoments
         A recursive Gaussian error model that computes the sample moments of
         the coarse bias.
+    failures : tinyDA.failures.FailureTracker
+        Handles and records failed model evaluations on both levels.
+    failed_evaluations : list
+        A record of the failed model evaluations, see
+        tinyDA.failures.FailureTracker. The coarse level is level 0, the
+        fine level is level 1.
 
     Methods
     -------
@@ -192,6 +245,9 @@ class DAChain:
         initial_parameters=None,
         adaptive_error_model=None,
         store_coarse_chain=True,
+        on_model_failure="reject",
+        max_consecutive_failures=3,
+        max_initial_draws=10,
     ):
         """
         Parameters
@@ -222,6 +278,18 @@ class DAChain:
         store_coarse_chain : bool, optional
             Whether to store the coarse chain. Disable if the sampler is
             taking up too much memory. Default is True.
+        on_model_failure : str, optional
+            What to do when a model evaluation fails. 'reject' (default)
+            rejects the proposal, 'raise' raises tinyDA.ModelEvaluationError.
+        max_consecutive_failures : int or None, optional
+            With on_model_failure='reject', how many model evaluations may
+            fail in a row, on either level, before
+            tinyDA.ConsecutiveFailuresError is raised. Default is 3. None
+            means there is no limit.
+        max_initial_draws : int, optional
+            With on_model_failure='reject' and no initial_parameters, how
+            many initial points to draw from the prior until the model
+            evaluations work. Default is 10.
         """
 
         # internalise posteriors and the proposal
@@ -242,24 +310,35 @@ class DAChain:
         self.chain_fine = []
         self.accepted_fine = []
 
-        # if the initial parameters are given, use them. otherwise,
-        # draw a random sample from the prior.
-        if initial_parameters is not None:
-            self.initial_parameters = initial_parameters
-        else:
-            self.initial_parameters = self.posterior_coarse.prior.rvs()
+        # set up the handling of failed model evaluations.
+        self.failures = FailureTracker(on_model_failure, max_consecutive_failures)
+
+        # create coarse and fine links with the initial parameters. if no
+        # initial parameters are given, they are drawn from the prior.
+        def create_initial_links_da(parameters):
+            return (
+                self.posterior_coarse.create_link(parameters),
+                self.posterior_fine.create_link(parameters),
+            )
+
+        self.initial_parameters, (initial_coarse, initial_fine) = create_initial_links(
+            create_initial_links_da,
+            self.posterior_coarse.prior,
+            initial_parameters,
+            self.failures,
+            max_initial_draws,
+            level=None,
+        )
 
         # append a link with the initial parameters to the coarse chain.
-        self.chain_coarse.append(
-            self.posterior_coarse.create_link(self.initial_parameters)
-        )
+        self.chain_coarse.append(initial_coarse)
         self.accepted_coarse.append(True)
         self.is_coarse.append(False)
         # append a link with the initial parameters to promoted_coarse as well
         # to keep the length compatible with the fine chain
         self.promoted_coarse.append(self.chain_coarse[0])
         # append a link with the initial parameters to the fine chain.
-        self.chain_fine.append(self.posterior_fine.create_link(self.initial_parameters))
+        self.chain_fine.append(initial_fine)
         self.accepted_fine.append(True)
 
         # setup the proposal
@@ -354,7 +433,10 @@ class DAChain:
                         ),
                         np.mean(self.accepted_fine[-100:]),
                     )
+                    + _failure_description(self.failures)
                 )
+
+            self.failures.iteration = len(self.chain_fine)
 
             # run the coarse chain.
             self._sample_coarse()
@@ -377,15 +459,30 @@ class DAChain:
                 self.is_coarse.append(False)
 
             else: # the promoted link has a different state than the last fine sample
-                proposal_link_fine = self.posterior_fine.create_link(
-                    promoted_link.parameters
-                )
+                start_time = time.perf_counter()
+                try:
+                    proposal_link_fine = self.posterior_fine.create_link(
+                        promoted_link.parameters
+                    )
 
-                # compute the delayed acceptance probability.
-                if self.adaptive_error_model == "state-dependent":
-                    alpha_2 = self._get_state_dependent_acceptance(proposal_link_fine)
-                else:
-                    alpha_2 = self._get_state_independent_acceptance(proposal_link_fine)
+                    # compute the delayed acceptance probability.
+                    if self.adaptive_error_model == "state-dependent":
+                        alpha_2 = self._get_state_dependent_acceptance(
+                            proposal_link_fine
+                        )
+                    else:
+                        alpha_2 = self._get_state_independent_acceptance(
+                            proposal_link_fine
+                        )
+                    self.failures.success()
+
+                # a failed fine model evaluation is rejected (or raised,
+                # depending on the failure handling).
+                except ModelEvaluationError as error:
+                    proposal_link_fine = self.failures.failure(
+                        error, 1, start_time=start_time
+                    )
+                    alpha_2 = 0
 
                 # Perform Metropolis adjustment, and update the coarse chain
                 # to restart from the previous accepted fine link.
@@ -418,17 +515,28 @@ class DAChain:
 
         # subsample the coarse model.
         for j in range(self.subchain_length):
-            # draw a new proposal, given the previous parameters.
-            proposal = self.proposal.make_proposal(self.chain_coarse[-1])
+            start_time = time.perf_counter()
+            try:
+                # draw a new proposal, given the previous parameters.
+                proposal = self.proposal.make_proposal(self.chain_coarse[-1])
 
-            # create a link from that proposal.
-            proposal_link_coarse = self.posterior_coarse.create_link(proposal)
+                # create a link from that proposal.
+                proposal_link_coarse = self.posterior_coarse.create_link(proposal)
 
-            # compute the acceptance probability, which is unique to
-            # the proposal.
-            alpha_1 = self.proposal.get_acceptance(
-                proposal_link_coarse, self.chain_coarse[-1]
-            )
+                # compute the acceptance probability, which is unique to
+                # the proposal.
+                alpha_1 = self.proposal.get_acceptance(
+                    proposal_link_coarse, self.chain_coarse[-1]
+                )
+                self.failures.success()
+
+            # a failed coarse model evaluation is rejected (or raised,
+            # depending on the failure handling).
+            except ModelEvaluationError as error:
+                proposal_link_coarse = self.failures.failure(
+                    error, 0, start_time=start_time
+                )
+                alpha_1 = 0
 
             # perform Metropolis adjustment.
             if np.random.random() < alpha_1:
@@ -447,6 +555,10 @@ class DAChain:
                 parameters_previous=self.chain_coarse[-2].parameters,
                 accepted=self.accepted_coarse,
             )
+
+    @property
+    def failed_evaluations(self):
+        return self.failures.failed_evaluations
 
     def _get_state_dependent_acceptance(self, proposal_link_fine):
         # compute the bias at the proposal.
@@ -570,6 +682,11 @@ class MLDAChain:
     bias : tinaDA.RecursiveSampleMoments
         A recursive Gaussian error model that computes the sample moments
         of the next-coarser bias.
+    failures : tinyDA.failures.FailureTracker
+        Handles and records failed model evaluations on all levels.
+    failed_evaluations : list
+        A record of the failed model evaluations, see
+        tinyDA.failures.FailureTracker. The coarsest level is level 0.
 
     Methods
     -------
@@ -586,6 +703,9 @@ class MLDAChain:
         initial_parameters=None,
         adaptive_error_model=None,
         store_coarse_chain=True,
+        on_model_failure="reject",
+        max_consecutive_failures=3,
+        max_initial_draws=10,
     ):
         """
         Parameters
@@ -612,6 +732,18 @@ class MLDAChain:
             Randomizes the subchain lengths, see e.g. Liu (2009). Sample to be promoted
             is drawn from uniform distribution, between 1 and subchain_length.
             Default is False.
+        on_model_failure : str, optional
+            What to do when a model evaluation fails. 'reject' (default)
+            rejects the proposal, 'raise' raises tinyDA.ModelEvaluationError.
+        max_consecutive_failures : int or None, optional
+            With on_model_failure='reject', how many model evaluations may
+            fail in a row, on any level, before
+            tinyDA.ConsecutiveFailuresError is raised. Default is 3. None
+            means there is no limit.
+        max_initial_draws : int, optional
+            With on_model_failure='reject' and no initial_parameters, how
+            many initial points to draw from the prior until the model
+            evaluations on all levels work. Default is 10.
         """
 
         # internalise the finest posterior and set the level.
@@ -627,17 +759,8 @@ class MLDAChain:
         # initialise a list, which holds boolean acceptance values.
         self.accepted = []
 
-        # if the initial parameters are given, use them. otherwise,
-        # draw a random sample from the prior.
-        if initial_parameters is not None:
-            self.initial_parameters = initial_parameters
-        else:
-            self.initial_parameters = self.posterior.prior.rvs()
-
-        # append a link with the initial parameters (this will automatically
-        # compute the model output, and the relevant probabilties.
-        self.chain.append(self.posterior.create_link(self.initial_parameters))
-        self.accepted.append(True)
+        # set up the handling of failed model evaluations, shared by all levels.
+        self.failures = FailureTracker(on_model_failure, max_consecutive_failures)
 
         # set the adative error model as an attribute.
         self.adaptive_error_model = adaptive_error_model
@@ -659,16 +782,37 @@ class MLDAChain:
                     "Randomize subchain length requires storing the coarse chain."
                 )        
 
-        # set the effective proposal to MLDA which runs on the next-coarser level.
-        self.proposal = MLDA(
-            posteriors[:-1],
-            proposal,
-            subchain_lengths[:-1],
-            self.initial_parameters,
-            self.adaptive_error_model,
-            self.store_coarse_chain,
-             self.randomize_subchain_length,
+        # create a link with the initial parameters on this level, and set
+        # the effective proposal to MLDA, which runs on the next-coarser level
+        # and creates the initial links there. if no initial parameters are
+        # given, they are drawn from the prior, until the evaluations on all
+        # levels work.
+        def create_initial_links_mlda(parameters):
+            link = self.posterior.create_link(parameters)
+            mlda_proposal = MLDA(
+                posteriors[:-1],
+                proposal,
+                subchain_lengths[:-1],
+                parameters,
+                self.adaptive_error_model,
+                self.store_coarse_chain,
+                self.randomize_subchain_length,
+                self.failures,
+            )
+            return link, mlda_proposal
+
+        self.initial_parameters, (initial_link, self.proposal) = create_initial_links(
+            create_initial_links_mlda,
+            self.posterior.prior,
+            initial_parameters,
+            self.failures,
+            max_initial_draws,
+            level=None,
         )
+
+        # append the initial link.
+        self.chain.append(initial_link)
+        self.accepted.append(True)
 
         # set up the adaptive error model.
         if self.adaptive_error_model is not None:
@@ -709,6 +853,10 @@ class MLDAChain:
             # pass the bias models to the next-coarser level.
             self.proposal.setup_adaptive_error_model(self.biases)
 
+    @property
+    def failed_evaluations(self):
+        return self.failures.failed_evaluations
+
     def sample(self, iterations, progressbar=True):
         """
         Parameters
@@ -730,7 +878,10 @@ class MLDAChain:
             if progressbar:
                 pbar.set_description(
                     "Running chain, \u03b1 = %0.2f" % np.mean(self.accepted[-100:])
+                    + _failure_description(self.failures)
                 )
+
+            self.failures.iteration = len(self.chain)
 
             # remove everything except the latest coarse link, if the coarse
             # chain shouldn't be stored.
@@ -749,17 +900,30 @@ class MLDAChain:
                 self.accepted.append(False)
 
             else:
-                # create a link from the promoted parameters.
-                proposal_link = self.posterior.create_link(promoted_link.parameters)
+                start_time = time.perf_counter()
+                try:
+                    # create a link from the promoted parameters.
+                    proposal_link = self.posterior.create_link(
+                        promoted_link.parameters
+                    )
 
-                # compute the MLDA acceptance probability, using the promoted
-                # link (not the last link of the subchain) as the coarse proposal.
-                alpha = self.proposal.get_acceptance(
-                    proposal_link,
-                    self.chain[-1],
-                    promoted_link,
-                    start_link,
-                )
+                    # compute the MLDA acceptance probability, using the promoted
+                    # link (not the last link of the subchain) as the coarse proposal.
+                    alpha = self.proposal.get_acceptance(
+                        proposal_link,
+                        self.chain[-1],
+                        promoted_link,
+                        start_link,
+                    )
+                    self.failures.success()
+
+                # a failed model evaluation is rejected (or raised, depending
+                # on the failure handling).
+                except ModelEvaluationError as error:
+                    proposal_link = self.failures.failure(
+                        error, self.level, start_time=start_time
+                    )
+                    alpha = 0
 
                 # perform Metropolis adjustment.
                 if np.random.random() < alpha:
@@ -803,3 +967,10 @@ class MLDAChain:
         # close the progressbar if it was initialised.
         if progressbar:
             pbar.close()
+
+
+def _failure_description(failures):
+    # a short note on failed model evaluations for the progressbar.
+    if failures.n_failed == 0:
+        return ""
+    return ", failed = {}".format(failures.n_failed)
