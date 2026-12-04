@@ -1,0 +1,79 @@
+"""Forward models and likelihoods that fail in controlled ways, for testing
+how tinyDA handles failed evaluations. They are defined at module level so
+that they can be pickled."""
+
+import numpy as np
+
+
+def identity_model(theta):
+    return np.array(theta, dtype=float)
+
+
+class FailingModel:
+    """Wraps a forward model and raises a RuntimeError on the given call
+    numbers (counted from 1). It does not use the random number generator."""
+
+    def __init__(self, base=identity_model, fail_on_calls=()):
+        self.base = base
+        self.fail_on_calls = set(fail_on_calls)
+        self.calls = 0
+
+    def __call__(self, theta):
+        self.calls += 1
+        if self.calls in self.fail_on_calls:
+            raise RuntimeError("simulated model crash on call {}".format(self.calls))
+        return self.base(theta)
+
+
+class NoneModel(FailingModel):
+    """Returns None on the given call numbers, like an external code whose
+    output files cannot be read."""
+
+    def __call__(self, theta):
+        self.calls += 1
+        if self.calls in self.fail_on_calls:
+            return None
+        return self.base(theta)
+
+
+class NaNModel(FailingModel):
+    """Returns NaN output on the given call numbers, which gives a NaN
+    log-likelihood."""
+
+    def __call__(self, theta):
+        self.calls += 1
+        output = self.base(theta)
+        if self.calls in self.fail_on_calls:
+            return np.full_like(output, np.nan)
+        return output
+
+
+class RegionFailingModel:
+    """Raises a RuntimeError wherever theta[index] > threshold."""
+
+    def __init__(self, base=identity_model, index=0, threshold=1.0):
+        self.base = base
+        self.index = index
+        self.threshold = threshold
+
+    def __call__(self, theta):
+        if theta[self.index] > self.threshold:
+            raise RuntimeError("simulated failure in parameter region")
+        return self.base(theta)
+
+
+class RaisingLikelihood:
+    """A likelihood whose loglike always raises."""
+
+    def loglike(self, x):
+        raise ValueError("simulated likelihood failure")
+
+
+class ConstantLikelihood:
+    """A likelihood that always returns the given value."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def loglike(self, x):
+        return self.value

@@ -305,10 +305,14 @@ To support this, the chain classes get:
 This fits models (for example in astrophysics) that sometimes crash or time out,
 where treating those parameters as extremely unlikely is acceptable.
 
-* `Posterior.create_link` catches the `ModelEvaluationError` and returns a
-  `FailedLink`. This is a `Link` subclass with `failed=True`,
-  `likelihood = posterior = -inf`, `model_output=None`, the exception text, and the
-  evaluation time.
+* `Posterior.create_link` always raises `ModelEvaluationError` (done in step 1). The
+  **chain loops** catch it and put a `FailedLink` in place of the proposal link
+  (`FailedLink.from_error`). This is a `Link` subclass with `failed=True`,
+  `likelihood = posterior = -inf`, `model_output=None`, the error text and a reason
+  code. Catching in the chains rather than in `Posterior` also covers model
+  evaluations made *inside proposals*: MALA's finite-difference gradient calls
+  `posterior.logpdf`, and `MultipleTry` evaluates its candidates remotely. A failure
+  there rejects the proposal.
 * The chain loops (`Chain`, `DAChain._sample_coarse`, the DA fine step,
   `MLDAChain.sample`, `MLDA.make_mlda_proposal` and `make_base_proposal`) check
   `proposal_link.failed` first and set `alpha = 0` without calling
@@ -528,7 +532,7 @@ Design:
 
 ---
 
-## 4. Tests (`tests/test_checkpoint.py`, plus small additions to existing files)
+## 4. Tests (`tests/test_model_failures.py` for A and G, `tests/test_checkpoint.py` for the rest; fixtures in `tests/failing_models.py`)
 
 ### Test fixtures (defined at module level so they can be pickled)
 
@@ -749,8 +753,11 @@ For each case, check that:
 
 ## 5. Order of implementation (suggested commits)
 
-1. `exceptions.py`, `FailedLink`, `Posterior` wrapping (`None` output, NaN), with
-   tests A.
+1. **Done.** `exceptions.py`, `FailedLink`, `Posterior` wrapping (`None` output,
+   NaN), `get_MAP`/`get_ML` treat a failed evaluation as +inf, with tests A
+   (`tests/test_model_failures.py`, fixtures in `tests/failing_models.py`).
+   Until step 2 lands, a NaN likelihood during sampling raises instead of being
+   rejected silently.
 2. Reject mode in all chain loops, `failed_evaluations`, `max_consecutive_failures`,
    initial-point redraw, with tests G. This alone already makes the astrophysics
    runs survive crashed model runs.

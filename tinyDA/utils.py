@@ -4,6 +4,7 @@ import scipy.stats as stats
 from scipy.optimize import minimize, differential_evolution, approx_fprime
 
 from .distributions import DefaultGaussianLogLike
+from .exceptions import ModelEvaluationError
 
 
 class RecursiveSampleMoments:
@@ -220,9 +221,12 @@ def get_MAP(posterior, **kwargs):
         Maximum a Posteriori estimate.
     """
 
-    negative_log_posterior = lambda parameters: -posterior.create_link(
-        parameters
-    ).posterior
+    def negative_log_posterior(parameters):
+        # treat a failed model evaluation as an extremely unlikely point.
+        try:
+            return -posterior.create_link(parameters).posterior
+        except ModelEvaluationError:
+            return np.inf
 
     method = kwargs.pop("method", None)
     if method == "differential_evolution":
@@ -254,9 +258,12 @@ def get_ML(posterior, **kwargs):
         Maximum Likelihood estimate.
     """
 
-    negative_log_likelihood = lambda parameters: -posterior.create_link(
-        parameters
-    ).likelihood
+    def negative_log_likelihood(parameters):
+        # treat a failed model evaluation as an extremely unlikely point.
+        try:
+            return -posterior.create_link(parameters).likelihood
+        except ModelEvaluationError:
+            return np.inf
 
     method = kwargs.pop("method", None)
     if method == "differential_evolution":

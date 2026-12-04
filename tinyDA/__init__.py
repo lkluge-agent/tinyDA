@@ -4,6 +4,7 @@ from .sampler import sample
 from .chain import *
 from .posterior import *
 from .link import *
+from .exceptions import ModelEvaluationError, SamplingInterrupted
 from .distributions import *
 from .proposal import *
 from .diagnostics import *

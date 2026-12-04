@@ -4,6 +4,7 @@ import numpy as np
 from numpy.linalg import inv
 
 from .link import Link
+from .exceptions import ModelEvaluationError
 
 
 class Posterior:
@@ -86,13 +87,30 @@ class Posterior:
         ----------
         tinyDA.Link
             A TinyDA.Link with attributes corresponding to the input parameters.
+
+        Raises
+        ----------
+        tinyDA.ModelEvaluationError
+            If the forward model raises an exception or returns None, or if
+            the likelihood raises an exception or evaluates to NaN.
+        TypeError
+            If the model output is neither a numpy array nor None.
         """
 
         # compute the prior of the parameters.
         prior = self.prior.logpdf(parameters)
 
         # get the model output and the qoi.
-        model_output = self.model(parameters)
+        try:
+            model_output = self.model(parameters)
+        except Exception as e:
+            raise ModelEvaluationError(
+                "Model evaluation failed at parameters {}: {}: {}".format(
+                    parameters, type(e).__name__, e
+                ),
+                parameters,
+                "model_exception",
+            ) from e
 
         # extract model output and qoi.
         if isinstance(model_output, tuple):
@@ -100,12 +118,23 @@ class Posterior:
         else:
             qoi = None
 
+        # a model that returns nothing, e.g. because the output of an
+        # external code could not be read, has failed.
+        if model_output is None:
+            raise ModelEvaluationError(
+                "Model returned no output at parameters {}.".format(parameters),
+                parameters,
+                "no_output",
+            )
+
         # check that model output is numpy array
         if not isinstance(model_output, np.ndarray):
             raise TypeError("Model output must be a numpy array!")
 
         # compute the likelihood.
-        likelihood = self.likelihood.loglike(model_output)
+        likelihood = self._compute_likelihood(
+            parameters, self.likelihood.loglike, model_output
+        )
 
         return Link(parameters, prior, model_output, likelihood, qoi)
 
@@ -121,17 +150,62 @@ class Posterior:
         ----------
         tinyDA.Link
             A TinyDA.Link with updated likelihood and posterior.
+
+        Raises
+        ----------
+        tinyDA.ModelEvaluationError
+            If the likelihood raises an exception or evaluates to NaN.
         """
+
+        # a failed link has no model output to update.
+        if link.failed:
+            return link
 
         if bias is None:
             # recompute the likelihood.
-            likelihood = self.likelihood.loglike(link.model_output)
+            likelihood = self._compute_likelihood(
+                link.parameters, self.likelihood.loglike, link.model_output
+            )
         else:
-            likelihood = self.likelihood.loglike_custom_bias(link.model_output, bias)
+            likelihood = self._compute_likelihood(
+                link.parameters,
+                self.likelihood.loglike_custom_bias,
+                link.model_output,
+                bias,
+            )
 
         return Link(
             link.parameters, link.prior, link.model_output, likelihood, link.qoi
         )
+
+    def _compute_likelihood(self, parameters, loglike, *args):
+        # evaluate the likelihood, and raise a ModelEvaluationError if it
+        # fails or is NaN.
+        try:
+            likelihood = loglike(*args)
+        except Exception as e:
+            raise ModelEvaluationError(
+                "Likelihood evaluation failed at parameters {}: {}: {}".format(
+                    parameters, type(e).__name__, e
+                ),
+                parameters,
+                "likelihood_exception",
+            ) from e
+
+        try:
+            is_nan = bool(np.any(np.isnan(likelihood)))
+        except TypeError:
+            # the likelihood is not numeric, so it cannot be checked.
+            is_nan = False
+
+        if is_nan:
+            raise ModelEvaluationError(
+                "Likelihood is NaN at parameters {}.".format(parameters),
+                parameters,
+                "nan_likelihood",
+            )
+
+        return likelihood
 
     def logpdf(self, parameters):
         """
