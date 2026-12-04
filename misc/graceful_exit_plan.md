@@ -937,8 +937,18 @@ For each case, check that:
      (`ArchiveManager.get_state()`) and a new manager is created from it on
      resume. Archive entries of an iteration that was rolled back are not
      removed.
-9. Docs: an example model wrapper with a timeout, a SLURM job-script example with
-   `--signal`, the statistical caveat, and an example notebook.
+9. **Done.** Docs: `docs/modules/checkpoint.rst` (failure options, the
+   statistical caveat, a model wrapper with a timeout, checkpoints, resuming,
+   signals, a SLURM job script with `--signal`, and the API), linked from the
+   index and the sampler page; a README section; and the executed example
+   notebook `examples/Failed Model Evaluations and Resuming.ipynb`. Notes:
+   * The notebook showed that failures tied to a region next to the
+     posterior can trip `max_consecutive_failures=3`; the docs say to raise
+     the limit (or use `None`) then.
+   * The progress-bar lines are stripped from the notebook's stored outputs
+     (they were 2 MB).
+   * `numpydoc_show_inherited_class_members` is off for the exceptions and
+     `DREAM` (inherited methods without stubs gave warnings).
 
 ---
 

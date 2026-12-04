@@ -401,7 +401,7 @@ def save_checkpoint(
         have not been started start.
 
     Returns
-    ----------
+    -------
     str
         The path of the written file.
     """
@@ -525,7 +525,7 @@ def load_checkpoint(path, posteriors=None, apply_biases=True):
         True. tinyDA.resume() sets it for each chain instead.
 
     Returns
-    ----------
+    -------
     dict
         The checkpoint, with keys 'version' (of tinyDA that wrote it),
         'posteriors' (of the run, coarsest first),
@@ -632,7 +632,7 @@ def checkpoint_to_result(checkpoint, trim=True):
         equal length. If False, each chain keeps its own length.
 
     Returns
-    ----------
+    -------
     dict
         The output of tinyDA.sample() for the chains that were started
         (renumbered from 0; 'chain_indices' gives their index in the run),

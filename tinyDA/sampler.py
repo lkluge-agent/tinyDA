@@ -1183,7 +1183,7 @@ def resume(
         See tinyDA.sample(). Default is the setting of the run.
 
     Returns
-    ----------
+    -------
     dict
         The output of tinyDA.sample(), for all chains.
     """

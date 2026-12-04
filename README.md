@@ -146,6 +146,15 @@ idata = tda.to_inference_data(my_chains, level='coarse', burnin=20000)
 
 The `idata` object can then be used with the ArviZ diagnostics suite to e.g. get MCMC statistics, plot the traces and so on.
 
+### Failed model evaluations, checkpoints and resuming
+Expensive models sometimes fail: they crash, run into a time limit, or their output cannot be read. A model evaluation fails if the model raises an exception or returns `None`, or if the likelihood raises an exception or is NaN. By default (`on_model_failure="reject"`), the proposal is then rejected, as if it were extremely unlikely, and the failure is recorded in `my_chains["failed_evaluations"]`. Note that this samples the posterior restricted to where the model works: if the failure probability depends on the parameters, the result is biased away from where failures are likely.
+
+If `max_consecutive_failures` evaluations (default 3) fail in a row, or with `on_model_failure="checkpoint"` at the first failure, sampling stops, the complete state of the sampler is saved to `checkpoint_path`, and the samples so far are returned. Sampling then continues exactly where it stopped, with the same result as a run that never stopped:
+```python
+my_chains = tda.resume("tinyDA_checkpoint.pkl")
+```
+Ctrl-C and the `SIGTERM` of a job scheduler stop sampling and save in the same way, and `SIGUSR1` (e.g. `#SBATCH --signal=B:USR1@900`) finishes the iteration in progress first. Set `checkpoint_interval` (in seconds) to also save periodically. This works for all samplers and proposals, sequentially and in parallel. See the [documentation](https://tinyda.readthedocs.io/en/latest/) and the example notebook *Failed Model Evaluations and Resuming*.
+
 ## Contributing
 If you feel that tinyDA is missing some features, or that something could be improved, please do not hesitate to create a fork and submit a PR! If you want to help improve the package, please have a look at the [issues](https://github.com/mikkelbue/tinyDA/issues) and consider if something seems doable to you.
 

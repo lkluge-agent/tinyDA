@@ -34,6 +34,12 @@ Features
 
 - ArviZ compatibility
 
+**Robust long runs**
+
+- Failed model evaluations are rejected and recorded, or stop sampling
+- Checkpoints, and resuming exactly where sampling stopped
+- Graceful exit on Ctrl-C and job-scheduler signals
+
 Documentation
 -------------
 
@@ -41,6 +47,7 @@ Documentation
    :maxdepth: 1
    
    modules/sampler
+   modules/checkpoint
    modules/posterior
    modules/proposals
    modules/distributions

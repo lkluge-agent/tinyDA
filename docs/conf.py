@@ -178,3 +178,12 @@ epub_exclude_files = ['search.html']
 
 
 # -- Extension configuration -------------------------------------------------
+
+# do not list inherited methods of these classes: those of Exception, and
+# get_adaptive_state(), which DREAM inherits from DREAMZ.
+numpydoc_show_inherited_class_members = {
+    "tinyDA.DREAM": False,
+    "tinyDA.ModelEvaluationError": False,
+    "tinyDA.ConsecutiveFailuresError": False,
+    "tinyDA.SamplingInterrupted": False,
+}
