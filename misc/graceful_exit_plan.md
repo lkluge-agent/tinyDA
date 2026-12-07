@@ -949,6 +949,21 @@ For each case, check that:
      (they were 2 MB).
    * `numpydoc_show_inherited_class_members` is off for the exceptions and
      `DREAM` (inherited methods without stubs gave warnings).
+10. **Done.** Follow-ups from the plan: `tinyDA.proposal_from_checkpoint(checkpoint,
+    chain=0)` (tests in `tests/test_warm_start.py`), and the docs note that failed
+    proposals count as rejections for the adaptive scaling, so a high failure
+    rate shrinks the step size. Notes:
+    * The proposal is a copy of the chain's coarsest proposal, without its links
+      to the old run (DREAM archive manager, MultipleTry remote posteriors).
+    * `setup_proposal()` resets history-based state (the sample moments of
+      `AdaptiveMetropolis`, the archive of `DREAMZ`/`DREAM`, the archive and
+      kernel of `KernelMALA`), so the chains now call `_setup_for_chain()`,
+      which puts the adaptive state back for a proposal marked by
+      `_prepare_warm_start()`. `DREAMZ.setup_proposal()` takes the saved archive
+      instead of drawing one, so `DREAM` shares that archive and no random
+      numbers are drawn for it. Proposals that are not marked behave as before.
+    * The counters (`t`, `k`) are kept, so adaptation continues where it was
+      (diminishing adaptation is not restarted).
 
 ---
 

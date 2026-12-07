@@ -28,6 +28,7 @@ The file is written atomically: to path + '.tmp' first, which then replaces
 path, so an existing checkpoint is never left half-written.
 """
 
+import copy
 import io
 import os
 import pickle
@@ -615,6 +616,62 @@ def _adaptive_state(proposal):
         return proposal.get_adaptive_state()
     except Exception:
         return None
+
+
+def proposal_from_checkpoint(checkpoint, chain=0):
+    """Returns the adapted proposal of a chain in a checkpoint, to start a
+    new run with it, e.g. with tinyDA.sample() and more chains, or with
+    other posteriors. This is a warm start, not a continuation: use
+    tinyDA.resume() to continue the run itself.
+
+    The proposal keeps its adaptive state (see get_adaptive_state(): e.g.
+    the scaling, the covariance, the adaptation counters, the sample
+    moments of AdaptiveMetropolis and the archive of DREAM(Z) and
+    KernelMALA), also when tinyDA.sample() sets it up for the new chains,
+    and continues to adapt from there. For Delayed Acceptance and MLDA,
+    this is the proposal of the coarsest level, which is what
+    tinyDA.sample() takes.
+
+    Parameters
+    ----------
+    checkpoint : str, os.PathLike or dict
+        The checkpoint file, or a checkpoint loaded by load_checkpoint().
+    chain : int, optional
+        The index of the chain in the run. Default is 0.
+
+    Returns
+    -------
+    tinyDA.Proposal
+        A copy of the proposal, ready to be passed to tinyDA.sample().
+    """
+
+    from .proposal import _prepare_warm_start
+
+    if not isinstance(checkpoint, dict):
+        checkpoint = load_checkpoint(checkpoint)
+    chains = checkpoint["chains"]
+    if not 0 <= chain < len(chains):
+        raise IndexError(
+            "The checkpoint has {} chains, not chain {}.".format(len(chains), chain)
+        )
+    if chains[chain] is None:
+        raise ValueError(
+            "Chain {} had not been started, so its proposal has not "
+            "adapted.".format(chain)
+        )
+
+    proposal = chains[chain].proposal
+    while hasattr(proposal, "is_local"):  # MLDA levels
+        proposal = proposal.proposal
+    proposal = copy.deepcopy(proposal)
+
+    # links to the old run, which the new run sets up again.
+    if hasattr(proposal, "archive_reference"):
+        proposal.archive_reference = None
+    if hasattr(proposal, "posteriors") and hasattr(proposal, "kernel"):
+        proposal.posteriors = None  # the remote posteriors of MultipleTry
+
+    return _prepare_warm_start(proposal)
 
 
 def checkpoint_to_result(checkpoint, trim=True):

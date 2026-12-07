@@ -146,7 +146,9 @@ def sample(
         samples the posterior restricted to where the model works. If the
         failure probability depends on the parameters, the result is
         biased away from where failures are likely; check
-        'failed_evaluations'.
+        'failed_evaluations'. With adaptive proposals, a failed proposal
+        counts as a rejection, so a high failure rate shrinks the step
+        size.
         'checkpoint' stops sampling, saves the state of all chains to
         checkpoint_path, warns, and returns the samples so far (with
         'status': 'incomplete'). Sampling can be continued with

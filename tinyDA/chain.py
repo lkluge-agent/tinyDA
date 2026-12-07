@@ -6,6 +6,7 @@ from tqdm import tqdm
 
 # internal imports
 from .proposal import *
+from .proposal import _setup_for_chain
 from .utils import *
 from .exceptions import ModelEvaluationError
 from .failures import FailureTracker, create_initial_links
@@ -112,8 +113,8 @@ class Chain:
         self.accepted.append(True)
 
         # setup the proposal
-        self.proposal.setup_proposal(
-            parameters=self.initial_parameters, posterior=self.posterior
+        _setup_for_chain(
+            self.proposal, parameters=self.initial_parameters, posterior=self.posterior
         )
 
     @property
@@ -381,8 +382,10 @@ class DAChain:
         self.accepted_fine.append(True)
 
         # setup the proposal
-        self.proposal.setup_proposal(
-            parameters=self.initial_parameters, posterior=self.posterior_coarse
+        _setup_for_chain(
+            self.proposal,
+            parameters=self.initial_parameters,
+            posterior=self.posterior_coarse,
         )
 
         # set the adaptive error model as an attribute.

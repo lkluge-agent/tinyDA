@@ -12,6 +12,7 @@ Failures, Checkpoints and Resuming
     tinyDA.save_checkpoint
     tinyDA.load_checkpoint
     tinyDA.checkpoint_to_result
+    tinyDA.proposal_from_checkpoint
     tinyDA.ModelEvaluationError
     tinyDA.ConsecutiveFailuresError
     tinyDA.SamplingInterrupted
@@ -72,6 +73,14 @@ What this means depends on how the failures depend on the parameters:
   close to a time limit in part of the parameter space): the posterior is
   biased away from where failures are likely. Check
   ``result["failed_evaluations"]`` for this.
+
+Failed evaluations also affect **adaptive proposals**: a failed proposal
+counts as a rejection in the acceptance rate that sets the adaptive scaling.
+This is consistent with the target above, but a high failure rate shrinks
+the step size, since the scaling is lowered until the acceptance rate
+(failures included) reaches its target. If many proposals fail, e.g. because
+the posterior lies against a region where the model fails, expect smaller
+steps and a slower-mixing chain.
 
 A wrapper for external models
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -165,6 +174,26 @@ In parallel mode, a chain that fails does not stop the others: they finish
 first, then the state of all chains is saved. ``MultipleTry`` proposals are
 connected to new Ray actors on resume, keeping their adaptation.
 
+Starting a new run with an adapted proposal
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:func:`tinyDA.proposal_from_checkpoint` returns the adapted proposal of a
+chain in a checkpoint (for Delayed Acceptance and MLDA, that of the coarsest
+level), to start a *new* run with it, e.g. with more chains or with other
+posteriors:
+
+.. code-block:: python
+
+    proposal = tda.proposal_from_checkpoint("tinyDA_checkpoint.pkl", chain=0)
+    result = tda.sample(my_posteriors, proposal, iterations=20000, n_chains=8)
+
+The proposal keeps its adaptive state (the scaling, the covariance, the
+adaptation counters, the sample moments of ``AdaptiveMetropolis``, the
+archive of ``DREAMZ``, ``DREAM`` and ``KernelMALA``, the kernel of
+``MultipleTry``) when the new chains are set up, and continues to adapt from
+there. Unlike :func:`tinyDA.resume`, the new run does not continue the
+samples of the old one.
+
 Graceful exit on signals
 ------------------------
 
@@ -252,6 +281,8 @@ Saving and loading checkpoints
 .. autofunction:: tinyDA.load_checkpoint
 
 .. autofunction:: tinyDA.checkpoint_to_result
+
+.. autofunction:: tinyDA.proposal_from_checkpoint
 
 Exceptions
 ----------

@@ -13,7 +13,12 @@ from .distributions import *
 from .proposal import *
 from .diagnostics import *
 from .utils import get_MAP, get_ML
-from .checkpoint import save_checkpoint, load_checkpoint, checkpoint_to_result
+from .checkpoint import (
+    save_checkpoint,
+    load_checkpoint,
+    checkpoint_to_result,
+    proposal_from_checkpoint,
+)
 from .umbridge import *
 
 try:

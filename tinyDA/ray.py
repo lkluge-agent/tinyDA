@@ -12,6 +12,7 @@ from scipy.special import logsumexp
 
 from .chain import Chain, DAChain, MLDAChain
 from .proposal import *
+from .proposal import _setup_for_chain
 from .link import FailedLink
 from .exceptions import ModelEvaluationError
 from .interrupt import (
@@ -474,7 +475,7 @@ class MultipleTry(Proposal):
 
     def setup_proposal(self, **kwargs):
         # pass the kwargs to the kernel.
-        self.kernel.setup_proposal(**kwargs)
+        _setup_for_chain(self.kernel, **kwargs)
 
         # initialise the posteriors.
         self.posteriors = [

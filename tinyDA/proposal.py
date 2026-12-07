@@ -17,6 +17,40 @@ from .failures import FailureTracker
 from .rng import GlobalRNGState
 
 
+def _prepare_warm_start(proposal):
+    """Marks a proposal (e.g. one taken from a checkpoint) to keep its
+    adaptive state when it is set up for a new chain: the attributes in
+    _adaptive_attributes and _warm_start_attributes are copied now, and
+    put back after setup_proposal(), which would otherwise start the
+    adaptation again (e.g. the sample moments of AdaptiveMetropolis, or the
+    archive of DREAMZ). The kernel of a MultipleTry proposal is marked as
+    well."""
+
+    names = tuple(proposal._adaptive_attributes) + tuple(
+        getattr(proposal, "_warm_start_attributes", ())
+    )
+    proposal._warm_start = {
+        name: deepcopy(getattr(proposal, name))
+        for name in names
+        if hasattr(proposal, name)
+    }
+    kernel = getattr(proposal, "kernel", None)
+    if isinstance(kernel, Proposal):
+        _prepare_warm_start(kernel)
+    return proposal
+
+
+def _setup_for_chain(proposal, **kwargs):
+    """Calls proposal.setup_proposal(**kwargs) for a new chain. If the
+    proposal was marked with _prepare_warm_start(), its adaptive state is
+    put back afterwards."""
+
+    proposal.setup_proposal(**kwargs)
+    warm = proposal.__dict__.pop("_warm_start", None)
+    if warm is not None:
+        proposal.__dict__.update(warm)
+
+
 class Proposal(GlobalRNGState):
     """Base proposal.
 
@@ -521,6 +555,10 @@ class AdaptiveMetropolis(GaussianRandomWalk):
         # set a counter of how many times, adapt() has been called.
         self.t = 0
 
+    # kept, with the adaptive attributes, when a proposal from a checkpoint
+    # starts a new chain (see _prepare_warm_start()).
+    _warm_start_attributes = ("AM_recursor",)
+
     def setup_proposal(self, **kwargs):
         # initialise the sampling moments, which will compute the
         # adaptive covariance operator.
@@ -819,6 +857,13 @@ class DREAMZ(GaussianRandomWalk):
             # DREAM-specific adaptivity
             self.LCR = np.zeros(self.nCR)
             self.DeltaCR = np.ones(self.nCR)
+
+        # a proposal from a checkpoint keeps its archive (see
+        # _prepare_warm_start()); DREAM then shares that archive.
+        warm = self.__dict__.get("_warm_start", {})
+        if "Z" in warm:
+            self.Z = deepcopy(warm["Z"])
+            return
 
         # draw initial archive with latin hypercube sampling.
         if self.Z_method == "lhs":
@@ -1555,8 +1600,10 @@ class MLDA(Proposal):
             self.proposal = proposal
 
             # set up the proposal.
-            self.proposal.setup_proposal(
-                parameters=self.initial_parameters, posterior=self.posterior
+            _setup_for_chain(
+                self.proposal,
+                parameters=self.initial_parameters,
+                posterior=self.posterior,
             )
 
             # set the current level make_proposal method to Metropolis-Hastings.
