@@ -299,7 +299,7 @@ def test_get_adaptive_state_is_a_copy(name):
         assert chain.proposal.C[0, 0] != 1e9
 
 
-def test_get_adaptive_state_of_mlda_and_multiple_try():
+def test_get_adaptive_state_of_mlda():
     chain = build("MLDA", base_models("MLDA"), adaptive_error_model="state-independent")
     chain.sample(5, progressbar=False)
     state = chain.proposal.get_adaptive_state()
@@ -308,6 +308,9 @@ def test_get_adaptive_state_of_mlda_and_multiple_try():
     assert set(state["proposal"]) == {"proposal"}
     assert "scaling" in state["proposal"]["proposal"]
 
+
+@pytest.mark.ray
+def test_get_adaptive_state_of_multiple_try():
     pytest.importorskip("ray")
     from tinyDA.ray import MultipleTry
 

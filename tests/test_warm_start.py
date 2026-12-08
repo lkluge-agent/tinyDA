@@ -116,6 +116,7 @@ def test_chain_that_was_not_started(tmp_path):
     tda.proposal_from_checkpoint(tda.load_checkpoint(path), chain=0)
 
 
+@pytest.mark.ray
 def test_multiple_try_kernel_is_kept(tmp_path):
     pytest.importorskip("ray")
     from tinyDA.ray import MultipleTry
@@ -136,6 +137,7 @@ def test_multiple_try_kernel_is_kept(tmp_path):
     new.sample(5, progressbar=False)
 
 
+@pytest.mark.ray
 def test_dream_shares_the_saved_archive(tmp_path):
     pytest.importorskip("ray")
     path = tmp_path / "checkpoint.pkl"

@@ -795,6 +795,7 @@ def test_sample_redraws_failed_initial_points():
 # ----- Ray
 
 
+@pytest.mark.ray
 def test_multiple_try_candidate_failures():
     pytest.importorskip("ray")
     from tinyDA.ray import MultipleTry
@@ -810,6 +811,7 @@ def test_multiple_try_candidate_failures():
     assert all(link.parameters[0] <= 0.5 for link in chain.chain)
 
 
+@pytest.mark.ray
 def test_parallel_sampling_records_failed_evaluations():
     pytest.importorskip("ray")
     np.random.seed(22)

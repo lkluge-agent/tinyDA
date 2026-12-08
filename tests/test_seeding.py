@@ -297,14 +297,11 @@ def test_chain_rng_without_stream_is_a_no_op():
 # Ray
 
 
-@pytest.mark.parametrize("n_levels", LEVELS)
-def test_sequential_and_parallel_give_same_samples(n_levels):
-    pytest.importorskip("ray")
-    sequential = run(n_levels, seed=26, n_chains=3, force_sequential=True)
-    parallel = run(n_levels, seed=26, n_chains=3, force_sequential=False)
-    assert_same_samples(sequential, parallel)
+# that sequential and parallel runs give the same samples, for every
+# sampler, is tested in test_parallel.py (test_parallel_equals_sequential).
 
 
+@pytest.mark.ray
 def test_sequential_and_parallel_failures_match():
     pytest.importorskip("ray")
     model = RegionFailingModel(threshold=0.3)
@@ -366,6 +363,7 @@ def test_independence_sampler_chains_differ():
     assert not np.array_equal(chain_parameters(out, "chain_0"), chain_parameters(out, "chain_1"))
 
 
+@pytest.mark.ray
 def test_parallel_chains_start_at_different_points():
     pytest.importorskip("ray")
     out = run(2, seed=29, n_chains=3, force_sequential=False)

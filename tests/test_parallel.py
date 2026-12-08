@@ -9,6 +9,8 @@ import pytest
 
 ray = pytest.importorskip("ray")
 
+pytestmark = pytest.mark.ray
+
 import tinyDA as tda
 import tinyDA.sampler as sampler_module
 from tinyDA.proposal import DREAM, GaussianRandomWalk
@@ -191,10 +193,15 @@ def handlers():
     return {name: signal.getsignal(getattr(signal, name)) for name in names if hasattr(signal, name)}
 
 
-@pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize(
-    "name", ["SIGTERM"] + (["SIGUSR1"] if hasattr(signal, "SIGUSR1") else [])
-)
+# SIGTERM ('immediate') for every sampler; SIGUSR1 ('finish_iteration') only
+# for MLDA, since the modes differ in the driver, not per sampler (the
+# sequential tests in test_interrupt.py cover both modes for every sampler).
+SIGNAL_CASES = [("SIGTERM", kind) for kind in KINDS]
+if hasattr(signal, "SIGUSR1"):
+    SIGNAL_CASES.append(("SIGUSR1", "MLDA"))
+
+
+@pytest.mark.parametrize("name, kind", SIGNAL_CASES)
 def test_signal_stops_all_chains(tmp_path, references, kind, name):
     before = handlers()
     path = tmp_path / "checkpoint.pkl"

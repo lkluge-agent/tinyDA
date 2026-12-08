@@ -23,3 +23,26 @@ def _run_in_tmp_path(tmp_path, monkeypatch):
     """tinyDA.sample() saves a checkpoint in the working directory when
     sampling stops early; keep those out of the repository."""
     monkeypatch.chdir(tmp_path)
+
+
+# Tests that start Ray are slow (most of the suite's run time), so they only
+# run when asked: with --run-ray (as in CI), or when selected with -m ray.
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--run-ray", action="store_true", default=False, help="also run the tests that use Ray"
+    )
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "ray: the test starts Ray (run with --run-ray or -m ray)")
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--run-ray") or "ray" in (config.getoption("markexpr") or ""):
+        return
+    skip = pytest.mark.skip(reason="uses Ray; run with --run-ray or -m ray")
+    for item in items:
+        if "ray" in item.keywords:
+            item.add_marker(skip)

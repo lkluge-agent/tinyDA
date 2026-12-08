@@ -510,6 +510,7 @@ def test_checkpoint_to_result_complete_matches_sample_output(tmp_path, kind):
 # Ray handles are not saved
 
 
+@pytest.mark.ray
 def test_ray_handles_are_saved_as_none(tmp_path):
     pytest.importorskip("ray")
     from tinyDA.ray import MultipleTry
