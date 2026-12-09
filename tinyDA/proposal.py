@@ -494,8 +494,12 @@ class AdaptiveMetropolis(GaussianRandomWalk):
             Parameter to prevent C from becoming singular. Must be small.
             Default is 1e-6.
         t0 : int, optional
-            When to start adapting the covariance matrix. Default is 0 (start
-            immediately).
+            When to start adapting the covariance matrix. Until iteration
+            t0, C0 is used. The sample covariance is estimated from the
+            samples from iteration t0 on, so that the samples before (e.g.
+            of a chain that has not yet reached the posterior) do not enter
+            it, and it replaces the covariance every period iterations after
+            t0. Default is 0 (estimate from the initial sample on).
         period : int, optional
             How often to adapt. Default is 100.
         adaptive : bool, optional
@@ -560,10 +564,16 @@ class AdaptiveMetropolis(GaussianRandomWalk):
     _warm_start_attributes = ("AM_recursor",)
 
     def setup_proposal(self, **kwargs):
-        # initialise the sampling moments, which will compute the
-        # adaptive covariance operator.
+        # the sampling moments, which will compute the adaptive covariance
+        # operator, are estimated from the samples from iteration t0 on.
+        # with t0 = 0, the initial sample is the first.
+        self.AM_recursor = None
+        if self.t0 == 0:
+            self._start_moments(kwargs["parameters"])
+
+    def _start_moments(self, parameters):
         self.AM_recursor = RecursiveSampleMoments(
-            kwargs["parameters"],
+            parameters,
             np.zeros((self.d, self.d)),
             sd=self.sd,
             epsilon=self.epsilon,
@@ -571,7 +581,7 @@ class AdaptiveMetropolis(GaussianRandomWalk):
 
     def get_adaptive_state(self):
         state = super().get_adaptive_state()
-        if hasattr(self, "AM_recursor"):
+        if getattr(self, "AM_recursor", None) is not None:
             state["AM_recursor"] = {
                 "mu": self.AM_recursor.mu.copy(),
                 "sigma": self.AM_recursor.sigma.copy(),
@@ -582,14 +592,19 @@ class AdaptiveMetropolis(GaussianRandomWalk):
     def adapt(self, **kwargs):
         super().adapt(**kwargs)
 
-        # AM is adaptive per definition. update the RecursiveSampleMoments
-        # with the given parameters.
-        self.AM_recursor.update(kwargs["parameters"])
-
-        if self.t >= self.t0 and self.t % self.period == 0:
-            self.C = self.AM_recursor.get_sigma()
+        # AM is adaptive per definition. from iteration t0 on, update the
+        # RecursiveSampleMoments with the given parameters; the samples
+        # before t0 are not used.
+        if self.t < self.t0:
+            return
+        if self.AM_recursor is None:
+            self._start_moments(kwargs["parameters"])
         else:
-            pass
+            self.AM_recursor.update(kwargs["parameters"])
+
+        # replace the covariance every period iterations after t0.
+        if self.t > self.t0 and (self.t - self.t0) % self.period == 0:
+            self.C = self.AM_recursor.get_sigma()
 
 
 class OperatorWeightedCrankNicolson(CrankNicolson):

@@ -964,6 +964,17 @@ For each case, check that:
       numbers are drawn for it. Proposals that are not marked behave as before.
     * The counters (`t`, `k`) are kept, so adaptation continues where it was
       (diminishing adaptation is not restarted).
+11. **Done.** `AdaptiveMetropolis` estimates its sample moments only from the
+    samples from iteration `t0` on (before, `t0` only delayed when the estimate was
+    first used, and it included the whole chain from the start). A chain that starts
+    far from the posterior otherwise carries its burn-in trajectory in the
+    covariance, which then is far too wide and decays only as 1/t: in a 6-d test
+    started 3 units away, acceptance was 0.02-0.15 over 40000 iterations; with the
+    estimate starting after the burn-in it is 0.20-0.26. The covariance is replaced
+    every `period` iterations after `t0`. `t0 = 0` (the default) is unchanged.
+    Tests in `tests/test_adaptive_metropolis.py`. The DA example now starts at the
+    prior covariance and passes `adaptive=am_adaptive`, which it had defined but
+    not used.
 
 ---
 
